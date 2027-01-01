@@ -1,4 +1,5 @@
 #include "ffx_fsr2_abi.h"
+#include "bridge_fallback.h"
 #include "mip_bias.h"
 #include "reframework_abi.h"
 
@@ -38,6 +39,64 @@ void TestFfxAbiLayout()
     std::printf("[PASS] FfxFsr2 2.1.2 ABI layout matches standard OptiScaler\n");
 }
 
+void TestFallbackDecisions()
+{
+    for (int mask = 0; mask < 8; ++mask)
+    {
+        const bool gameDx12 = (mask & 1) != 0;
+        const bool ready = (mask & 2) != 0;
+        const bool failed = (mask & 4) != 0;
+        CHECK(bridge::CanUseDmc5Bridge(gameDx12, ready, failed) == (mask == 3),
+              "DMC5 must require game DX12 and a ready bridge without failure");
+    }
+
+    CHECK(std::fabs(bridge::MapDmc5ImageQualityRate(0.8f, 0.0f) - 1.0f / 1.5f) < 0.0001f,
+          "DMC5 80% must map to Quality when enabled");
+    CHECK(bridge::MapDmc5ImageQualityRate(1.0f, 0.0f) == 1.0f, "DMC5 100% must remain native");
+    CHECK(bridge::MapDmc5ImageQualityRate(1.1f, 0.5f) == 1.1f, "Supersampling must remain unchanged");
+
+    // Simulate successful replacements followed by a failed dispatch.
+    for (bool dispatchSucceeded : { true, true, true, false })
+    {
+        int frameOutput = 1; // Native EASU ran this frame.
+        if (dispatchSucceeded) frameOutput = 2;
+        bridge::RunNativeUnlessReplaced(dispatchSucceeded, [&] {
+            CHECK(frameOutput == 1, "Native RCAS requires this frame's EASU output");
+            frameOutput = 3;
+        });
+        CHECK(frameOutput == (dispatchSucceeded ? 2 : 3), "RCAS fallback must follow dispatch result");
+    }
+    std::printf("[PASS] DMC5 gating and RE8 dispatch fallback decisions verified\n");
+}
+
+void TestShimHookDetection(bool (*isHooked)(), FARPROC create, FARPROC dispatch, FARPROC destroy)
+{
+    // Simulate partial detours without invoking the patched exports.
+    FARPROC required[] = { create, dispatch, destroy };
+    unsigned char saved[3] {};
+    for (int i = 0; i < 3; ++i) saved[i] = *reinterpret_cast<unsigned char*>(required[i]);
+    for (int i = 0; i < 3; ++i)
+    {
+        auto* code = reinterpret_cast<unsigned char*>(required[i]);
+        DWORD protection = 0, ignored = 0;
+        CHECK(VirtualProtect(code, 1, PAGE_EXECUTE_READWRITE, &protection), "Cannot simulate detour");
+        *code = static_cast<unsigned char>(saved[i] ^ 1);
+        FlushInstructionCache(GetCurrentProcess(), code, 1);
+        CHECK(VirtualProtect(code, 1, protection, &ignored), "Cannot restore code protection");
+        CHECK(isHooked() == (i == 2), "All three exports must be hooked");
+    }
+    for (int i = 0; i < 3; ++i)
+    {
+        auto* code = reinterpret_cast<unsigned char*>(required[i]);
+        DWORD protection = 0, ignored = 0;
+        CHECK(VirtualProtect(code, 1, PAGE_EXECUTE_READWRITE, &protection), "Cannot restore detour");
+        *code = saved[i];
+        FlushInstructionCache(GetCurrentProcess(), code, 1);
+        CHECK(VirtualProtect(code, 1, protection, &ignored), "Cannot restore code protection");
+    }
+    CHECK(!isHooked(), "Restored exports must report unhooked");
+}
+
 void TestShimDllExports(const char* shimPath)
 {
     HMODULE mod = LoadLibraryA(shimPath);
@@ -61,6 +120,8 @@ void TestShimDllExports(const char* shimPath)
     CHECK(uniqueAddrs.size() == 5, "Exports were folded by ICF — Detours would fail!");
     auto isHooked = reinterpret_cast<bool (*)()>(GetProcAddress(mod, "REUpscalerBridgeIsHooked"));
     CHECK(isHooked != nullptr && !isHooked(), "Unhooked shim must report native fallback");
+    TestShimHookDetection(isHooked, GetProcAddress(mod, names[0]), GetProcAddress(mod, names[1]),
+                          GetProcAddress(mod, names[2]));
 
     using PFN_Create = ffx_abi::FfxErrorCode (*)(ffx_abi::FfxFsr2Context*, const ffx_abi::FfxFsr2ContextDescription*);
     using PFN_Dispatch = ffx_abi::FfxErrorCode (*)(ffx_abi::FfxFsr2Context*,
@@ -136,6 +197,7 @@ int main(int argc, char** argv)
 {
     TestFfxAbiLayout();
     TestMipBiasMathAndFilter();
+    TestFallbackDecisions();
     if (argc > 1)
         TestShimDllExports(argv[1]);
     std::printf("ALL BRIDGE TESTS PASSED!\n");

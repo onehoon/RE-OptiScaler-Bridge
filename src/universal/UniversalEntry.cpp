@@ -1,6 +1,7 @@
 #include "GameRouter.h"
 #include "d3d12_bridge.h"
 #include "dmc5_engine.h"
+#include "fsr2_client.h"
 #include "log.h"
 #include "re4_engine.h"
 #include "re8_engine.h"
@@ -77,6 +78,21 @@ DWORD WINAPI Initialize(LPVOID)
     case Game::Re8: bridge::re8::InstallEngineHooks(); break;
     case Game::Dmc5: bridge::dmc5::InstallEngineHooks(); break;
     default: break;
+    }
+    // Initialize runs on a new thread after the loader lock is released. Install
+    // engine hooks first, then wait for OptiScaler to hook the sibling shim.
+    if (game != Game::Re4)
+    {
+        wchar_t modulePath[32768] {};
+        const DWORD moduleLen = GetModuleFileNameW(self, modulePath, _countof(modulePath));
+        const auto shim = moduleLen && moduleLen < _countof(modulePath)
+            ? bridge::router::Sibling({modulePath, moduleLen}) : std::wstring {};
+        if (shim.empty() || GetFileAttributesW(shim.c_str()) == INVALID_FILE_ATTRIBUTES)
+        {
+            BRIDGE_LOG_WARN("Sibling FSR2 shim is missing; native rendering remains enabled");
+            return 0;
+        }
+        while (!bridge::fsr2::Prepare()) Sleep(5000);
     }
     return 0;
 }

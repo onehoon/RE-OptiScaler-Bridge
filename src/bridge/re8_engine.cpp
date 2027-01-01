@@ -2,6 +2,7 @@
 
 #include "frame_snapshot.h"
 #include "fsr2_client.h"
+#include "bridge_fallback.h"
 #include "log.h"
 #include "mip_bias.h"
 #include "mv_convert.h"
@@ -78,6 +79,14 @@ std::atomic<bool> g_hooksActive { false };
 std::atomic<bool> g_upscalerActive { false };
 std::atomic<bool> g_optiScalerFailed { false };
 std::atomic<bool> g_sawRcas { false };
+
+bool CanUseBridge()
+{
+#ifdef RE_BRIDGE_UNIVERSAL
+    if (!bridge::fsr2::IsReady()) return false;
+#endif
+    return !g_optiScalerFailed.load(std::memory_order_acquire);
+}
 std::atomic<bool> g_pendingReset { false };
 std::atomic<uint64_t> g_taaFrame { 0 };
 std::atomic<uint64_t> g_lastFsrFrame { 0 };
@@ -374,15 +383,17 @@ void Hook_ExecuteFsr1Rcas(uintptr_t renderOutput, uintptr_t renderCtx, void* inp
                           uint8_t isHdr10)
 {
     g_sawRcas.store(true, std::memory_order_release);
-    if (!g_optiScalerFailed.load(std::memory_order_acquire) && g_pendingEasu.valid &&
+    if (CanUseBridge() && g_pendingEasu.valid &&
         g_pendingEasu.renderOutput == renderOutput)
     {
         Re8FrameEntry entry {};
         if (TryCaptureFrameSafe(renderOutput, g_pendingEasu.colorSrv, outputUav, entry))
         {
-            bridge::mip_bias::Update(entry.snap.renderWidth, entry.snap.displayWidth);
             g_lastFsrFrame.store(g_taaFrame.load(std::memory_order_relaxed), std::memory_order_release);
+#ifndef RE_BRIDGE_UNIVERSAL
+            bridge::mip_bias::Update(entry.snap.renderWidth, entry.snap.displayWidth);
             g_upscalerActive.store(true, std::memory_order_release);
+#endif
             std::lock_guard lock(g_queueMutex);
             if (g_frameQueue.size() >= 8)
                 g_frameQueue.pop_front();
@@ -517,18 +528,27 @@ HRESULT STDMETHODCALLTYPE hkReset(ID3D12GraphicsCommandList* list, ID3D12Command
 
 void STDMETHODCALLTYPE hkDispatch(ID3D12GraphicsCommandList* list, UINT x, UINT y, UINT z)
 {
+#ifdef RE_BRIDGE_UNIVERSAL
+    bool replaced = false;
+#endif
     if (!g_inBridgeEval && list != nullptr)
     {
         const CmdListState* state = GetCmdStateFast(list);
         const Re8Pass pass = GetRe8PassFast(state->pso);
         if (pass == Re8Pass::Easu)
         {
+#ifndef RE_BRIDGE_UNIVERSAL
             if (g_sawRcas.load(std::memory_order_acquire) && g_upscalerActive.load(std::memory_order_acquire) &&
                 !g_optiScalerFailed.load(std::memory_order_acquire))
             {
                 // Skip native FSR 1.0 EASU; OptiScaler will run at RCAS directly into the Linear HDR output.
                 return;
             }
+#else
+            // Keep this frame's EASU output available if the later replacement fails.
+            o_Dispatch(list, x, y, z);
+            return;
+#endif
         }
         else if (pass == Re8Pass::Rcas)
         {
@@ -598,13 +618,35 @@ void STDMETHODCALLTYPE hkDispatch(ID3D12GraphicsCommandList* list, UINT x, UINT 
                     g_inBridgeEval = false;
 
                     if (ok)
+                    {
+#ifdef RE_BRIDGE_UNIVERSAL
+                        bridge::mip_bias::Update(entry.snap.renderWidth, entry.snap.displayWidth);
+                        g_upscalerActive.store(true, std::memory_order_release);
+                        replaced = true;
+#else
                         return;
-                    g_optiScalerFailed.store(true, std::memory_order_release);
+#endif
+                    }
+                    else
+                    {
+                        g_optiScalerFailed.store(true, std::memory_order_release);
+                        if (g_upscalerActive.exchange(false, std::memory_order_acq_rel))
+                            bridge::mip_bias::Reset();
+                    }
                 }
             }
+#ifdef RE_BRIDGE_UNIVERSAL
+            // An empty queue or unavailable device also leaves native RCAS in charge.
+            if (!replaced && g_upscalerActive.exchange(false, std::memory_order_acq_rel))
+                bridge::mip_bias::Reset();
+#endif
         }
     }
+#ifdef RE_BRIDGE_UNIVERSAL
+    bridge::RunNativeUnlessReplaced(replaced, [&] { o_Dispatch(list, x, y, z); });
+#else
     o_Dispatch(list, x, y, z);
+#endif
 }
 
 void EnsureCmdListHooked(ID3D12GraphicsCommandList* list)

@@ -26,6 +26,7 @@ using PFN_ffxFsr2ContextDispatch = ffx_abi::FfxErrorCode (*)(ffx_abi::FfxFsr2Con
 using PFN_ffxFsr2ContextDestroy = ffx_abi::FfxErrorCode (*)(ffx_abi::FfxFsr2Context*);
 
 std::mutex g_clientMutex;
+std::atomic<bool> g_ready { false };
 HMODULE g_shimModule = nullptr;
 bool g_shimLoadAttempted = false;
 PFN_ffxFsr2ContextCreate g_pfnCreate = nullptr;
@@ -128,7 +129,12 @@ bool EnsureShimLoadedLocked()
     const auto hooked = reinterpret_cast<IsHooked>(GetProcAddress(g_shimModule, "REUpscalerBridgeIsHooked"));
     if (!hooked || !hooked())
     {
-        BRIDGE_LOG_WARN("FSR2 shim is incompatible or OptiScaler has not hooked it: %ls", shimPath.c_str());
+        static bool loggedUnhooked = false;
+        if (!loggedUnhooked)
+        {
+            BRIDGE_LOG_WARN("FSR2 shim is incompatible or OptiScaler has not hooked it: %ls", shimPath.c_str());
+            loggedUnhooked = true;
+        }
         FreeLibrary(g_shimModule);
         g_shimModule = nullptr;
         return false;
@@ -172,6 +178,7 @@ bool EnsureShimLoadedLocked()
         return false;
     }
 
+    g_ready.store(true, std::memory_order_release);
     BRIDGE_LOG_INFO("Loaded ffx_fsr2_api_x64.dll at %p (ready for standard OptiScaler)", g_shimModule);
     return true;
 }
@@ -298,6 +305,17 @@ ContextState* EnsureContextLocked(ID3D12Device* device, const bridge::re4::Nativ
 }
 } // namespace
 
+bool Prepare()
+{
+    std::lock_guard lock(g_clientMutex);
+    return EnsureShimLoadedLocked();
+}
+
+bool IsReady()
+{
+    return g_ready.load(std::memory_order_acquire);
+}
+
 bool Dispatch(ID3D12Device* device, ID3D12GraphicsCommandList* commandList, const bridge::re4::NativeFrameSnapshot& snap)
 {
     if (device == nullptr || commandList == nullptr)
@@ -355,6 +373,7 @@ bool Dispatch(ID3D12Device* device, ID3D12GraphicsCommandList* commandList, cons
 void Shutdown()
 {
     std::lock_guard lock(g_clientMutex);
+    g_ready.store(false, std::memory_order_release);
     for (auto& state : g_contexts)
     {
         if (state.created && g_pfnDestroy != nullptr) g_pfnDestroy(&state.context);

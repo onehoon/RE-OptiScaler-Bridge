@@ -11,5 +11,8 @@ namespace bridge::fsr2
 // Returns true iff OptiScaler intercepted and returned FFX_OK.
 bool Dispatch(ID3D12Device* device, ID3D12GraphicsCommandList* commandList, const bridge::re4::NativeFrameSnapshot& snap);
 
+// Prepare outside the loader lock, before redirecting native engine passes.
+bool Prepare();
+bool IsReady();
 void Shutdown();
 } // namespace bridge::fsr2

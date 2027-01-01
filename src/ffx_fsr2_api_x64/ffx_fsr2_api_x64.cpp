@@ -22,7 +22,9 @@ volatile long g_dispatchCalls = 0;
 volatile long g_destroyCalls = 0;
 volatile long g_ratioCalls = 0;
 volatile long g_resCalls = 0;
+unsigned char g_originalCreate[8] {};
 unsigned char g_originalDispatch[8] {};
+unsigned char g_originalDestroy[8] {};
 } // namespace
 
 extern "C"
@@ -53,13 +55,6 @@ ffxFsr2ContextDispatch(ffx_abi::FfxFsr2Context* context, const ffx_abi::FfxFsr2D
     return ffx_abi::FFX_ERROR_BACKEND_API_ERROR;
 }
 
-// OptiScaler detours the dispatch export after LoadLibrary returns.
-__declspec(dllexport) bool REUpscalerBridgeIsHooked()
-{
-    return std::memcmp(g_originalDispatch, reinterpret_cast<const void*>(&ffxFsr2ContextDispatch),
-                       sizeof(g_originalDispatch)) != 0;
-}
-
 __declspec(dllexport) __declspec(noinline) ffx_abi::FfxErrorCode
 ffxFsr2ContextDestroy(ffx_abi::FfxFsr2Context* context)
 {
@@ -70,6 +65,14 @@ ffxFsr2ContextDestroy(ffx_abi::FfxFsr2Context* context)
     context->data[0] = 0;
     context->data[1] = 0;
     return ffx_abi::FFX_OK;
+}
+
+// OptiScaler detours the required exports after LoadLibrary returns.
+__declspec(dllexport) bool REUpscalerBridgeIsHooked()
+{
+    return std::memcmp(g_originalCreate, reinterpret_cast<const void*>(&ffxFsr2ContextCreate), sizeof(g_originalCreate)) != 0 &&
+        std::memcmp(g_originalDispatch, reinterpret_cast<const void*>(&ffxFsr2ContextDispatch), sizeof(g_originalDispatch)) != 0 &&
+        std::memcmp(g_originalDestroy, reinterpret_cast<const void*>(&ffxFsr2ContextDestroy), sizeof(g_originalDestroy)) != 0;
 }
 
 __declspec(dllexport) __declspec(noinline) float
@@ -109,7 +112,10 @@ ffxFsr2GetRenderResolutionFromQualityMode(uint32_t* renderWidth, uint32_t* rende
 BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID)
 {
     if (reason == DLL_PROCESS_ATTACH)
-        std::memcpy(g_originalDispatch, reinterpret_cast<const void*>(&ffxFsr2ContextDispatch),
-                    sizeof(g_originalDispatch));
+    {
+        std::memcpy(g_originalCreate, reinterpret_cast<const void*>(&ffxFsr2ContextCreate), sizeof(g_originalCreate));
+        std::memcpy(g_originalDispatch, reinterpret_cast<const void*>(&ffxFsr2ContextDispatch), sizeof(g_originalDispatch));
+        std::memcpy(g_originalDestroy, reinterpret_cast<const void*>(&ffxFsr2ContextDestroy), sizeof(g_originalDestroy));
+    }
     return TRUE;
 }
