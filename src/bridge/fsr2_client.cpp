@@ -2,6 +2,9 @@
 
 #include "ffx_fsr2_abi.h"
 #include "log.h"
+#ifdef RE_BRIDGE_UNIVERSAL
+#include "../universal/GameRouter.h"
+#endif
 
 #include <windows.h>
 
@@ -23,18 +26,65 @@ using PFN_ffxFsr2ContextDispatch = ffx_abi::FfxErrorCode (*)(ffx_abi::FfxFsr2Con
 using PFN_ffxFsr2ContextDestroy = ffx_abi::FfxErrorCode (*)(ffx_abi::FfxFsr2Context*);
 
 std::mutex g_clientMutex;
+std::atomic<bool> g_ready { false };
+#ifdef RE_BRIDGE_UNIVERSAL
+bool g_permanentConflict = false;
+#endif
 HMODULE g_shimModule = nullptr;
 bool g_shimLoadAttempted = false;
 PFN_ffxFsr2ContextCreate g_pfnCreate = nullptr;
 PFN_ffxFsr2ContextDispatch g_pfnDispatch = nullptr;
 PFN_ffxFsr2ContextDestroy g_pfnDestroy = nullptr;
 
-ffx_abi::FfxFsr2Context g_context {};
-bool g_contextCreated = false;
-ID3D12Device* g_contextDevice = nullptr;
-std::array<UINT, 4> g_contextSize {}; // renderW, renderH, displayW, displayH
-bool g_forceReset = true;
+struct ContextState
+{
+    ffx_abi::FfxFsr2Context context {};
+    ID3D12Device* device = nullptr;
+    std::array<UINT, 4> size {};
+    bool hdr = false, jittered = false, created = false, reset = true;
+    uint64_t used = 0;
+};
+#ifdef RE_BRIDGE_UNIVERSAL
+std::array<ContextState, 3> g_contexts {};
+#else
+std::array<ContextState, 1> g_contexts {};
+#endif
+uint64_t g_useCounter = 0;
 
+#ifdef RE_BRIDGE_UNIVERSAL
+std::wstring ModulePath(HMODULE module)
+{
+    wchar_t path[32768] {};
+    const DWORD len = GetModuleFileNameW(module, path, _countof(path));
+    return len && len < _countof(path) ? std::wstring(path, len) : std::wstring {};
+}
+
+bool SameFile(const std::wstring& a, const std::wstring& b)
+{
+    if (a.empty() || b.empty()) return false;
+    const auto open = [](const std::wstring& path) {
+        return CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    };
+    HANDLE first = open(a), second = open(b);
+    BY_HANDLE_FILE_INFORMATION x {}, y {};
+    const bool same = first != INVALID_HANDLE_VALUE && second != INVALID_HANDLE_VALUE &&
+        GetFileInformationByHandle(first, &x) && GetFileInformationByHandle(second, &y) &&
+        x.dwVolumeSerialNumber == y.dwVolumeSerialNumber && x.nFileIndexHigh == y.nFileIndexHigh &&
+        x.nFileIndexLow == y.nFileIndexLow;
+    if (first != INVALID_HANDLE_VALUE) CloseHandle(first);
+    if (second != INVALID_HANDLE_VALUE) CloseHandle(second);
+    return same;
+}
+
+std::wstring GetShimPath()
+{
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(&GetShimPath), &self)) return {};
+    return bridge::router::Sibling(ModulePath(self));
+}
+#else
 std::wstring GetExeDir()
 {
     wchar_t buf[MAX_PATH] {};
@@ -47,11 +97,57 @@ std::wstring GetExeDir()
         path.resize(slash + 1);
     return path;
 }
+#endif
 
 bool EnsureShimLoadedLocked()
 {
     if (g_pfnCreate != nullptr && g_pfnDispatch != nullptr && g_pfnDestroy != nullptr)
         return true;
+#ifdef RE_BRIDGE_UNIVERSAL
+    if (g_permanentConflict) return false;
+    static ULONGLONG nextAttempt = 0;
+    const auto now = GetTickCount64();
+    if (now < nextAttempt) return false;
+    nextAttempt = now + 5000;
+    const std::wstring shimPath = GetShimPath();
+    if (shimPath.empty() || GetFileAttributesW(shimPath.c_str()) == INVALID_FILE_ATTRIBUTES)
+    {
+        g_permanentConflict = true;
+        BRIDGE_LOG_WARN("Sibling FSR2 shim not found: %ls", shimPath.c_str());
+        return false;
+    }
+    const auto existing = GetModuleHandleW(L"ffx_fsr2_api_x64.dll");
+    if (existing && !SameFile(shimPath, ModulePath(existing)))
+    {
+        g_permanentConflict = true;
+        BRIDGE_LOG_WARN("A different FSR2 shim is already loaded: %ls", ModulePath(existing).c_str());
+        return false;
+    }
+    g_shimModule = LoadLibraryW(shimPath.c_str());
+    if (!g_shimModule || !SameFile(shimPath, ModulePath(g_shimModule)))
+    {
+        BRIDGE_LOG_WARN("Failed to load the sibling FSR2 shim: %ls", shimPath.c_str());
+        if (g_shimModule) FreeLibrary(g_shimModule);
+        g_shimModule = nullptr;
+        return false;
+    }
+    using IsHooked = bool (*)();
+    const auto hooked = reinterpret_cast<IsHooked>(GetProcAddress(g_shimModule, "REUpscalerBridgeIsHooked"));
+    if (!hooked) g_permanentConflict = true;
+    if (!hooked || !hooked())
+    {
+        static bool loggedUnhooked = false;
+        if (!loggedUnhooked)
+        {
+            BRIDGE_LOG_WARN("FSR2 shim is incompatible or OptiScaler has not hooked it: %ls", shimPath.c_str());
+            loggedUnhooked = true;
+        }
+        FreeLibrary(g_shimModule);
+        g_shimModule = nullptr;
+        return false;
+    }
+    BRIDGE_LOG_INFO("Resolved hooked FSR2 shim: %ls", shimPath.c_str());
+#else
     if (g_shimLoadAttempted)
         return false;
     g_shimLoadAttempted = true;
@@ -69,6 +165,7 @@ bool EnsureShimLoadedLocked()
                          GetLastError());
         return false;
     }
+#endif
 
     g_pfnCreate = reinterpret_cast<PFN_ffxFsr2ContextCreate>(GetProcAddress(g_shimModule, "ffxFsr2ContextCreate"));
     g_pfnDispatch =
@@ -77,13 +174,21 @@ bool EnsureShimLoadedLocked()
 
     if (g_pfnCreate == nullptr || g_pfnDispatch == nullptr || g_pfnDestroy == nullptr)
     {
+#ifdef RE_BRIDGE_UNIVERSAL
+        g_permanentConflict = true;
+#endif
         BRIDGE_LOG_ERROR("ffx_fsr2_api_x64.dll is missing required FSR 2 exports");
         g_pfnCreate = nullptr;
         g_pfnDispatch = nullptr;
         g_pfnDestroy = nullptr;
+#ifdef RE_BRIDGE_UNIVERSAL
+        FreeLibrary(g_shimModule);
+        g_shimModule = nullptr;
+#endif
         return false;
     }
 
+    g_ready.store(true, std::memory_order_release);
     BRIDGE_LOG_INFO("Loaded ffx_fsr2_api_x64.dll at %p (ready for standard OptiScaler)", g_shimModule);
     return true;
 }
@@ -162,18 +267,24 @@ ffx_abi::FfxResource MakeFfxResource(ID3D12Resource* res, const wchar_t* name, f
     return out;
 }
 
-bool EnsureContextLocked(ID3D12Device* device, const bridge::re4::NativeFrameSnapshot& snap)
+ContextState* EnsureContextLocked(ID3D12Device* device, const bridge::re4::NativeFrameSnapshot& snap)
 {
     const std::array<UINT, 4> desiredSize { snap.renderWidth, snap.renderHeight, snap.displayWidth,
                                             snap.displayHeight };
-    if (g_contextCreated && g_contextDevice == device && g_contextSize == desiredSize)
-        return true;
-
-    if (g_contextCreated)
+    ContextState* selected = &g_contexts[0];
+    for (auto& state : g_contexts)
     {
-        g_pfnDestroy(&g_context);
-        g_contextCreated = false;
+        if (state.created && state.device == device && state.size == desiredSize &&
+            state.hdr == snap.hdr && state.jittered == snap.mvJittered)
+        {
+            state.used = ++g_useCounter;
+            return &state;
+        }
+        if (!state.created || (selected->created && state.used < selected->used))
+            selected = &state;
     }
+    if (selected->created) g_pfnDestroy(&selected->context);
+    *selected = {};
 
     ffx_abi::FfxFsr2ContextDescription desc {};
     desc.flags = ffx_abi::FFX_FSR2_ENABLE_DEPTH_INVERTED | ffx_abi::FFX_FSR2_ENABLE_AUTO_EXPOSURE;
@@ -185,22 +296,39 @@ bool EnsureContextLocked(ID3D12Device* device, const bridge::re4::NativeFrameSna
     desc.displaySize = { snap.displayWidth, snap.displayHeight };
     desc.device = device;
 
-    const auto rc = g_pfnCreate(&g_context, &desc);
+    const auto rc = g_pfnCreate(&selected->context, &desc);
     if (rc != ffx_abi::FFX_OK)
     {
         BRIDGE_LOG_WARN("ffxFsr2ContextCreate failed: 0x%08X", static_cast<unsigned>(rc));
-        return false;
+        return nullptr;
     }
 
-    g_contextCreated = true;
-    g_contextDevice = device;
-    g_contextSize = desiredSize;
-    g_forceReset = true;
+    selected->created = true;
+    selected->device = device;
+    selected->size = desiredSize;
+    selected->hdr = snap.hdr;
+    selected->jittered = snap.mvJittered;
+    selected->used = ++g_useCounter;
     BRIDGE_LOG_INFO("Created FSR 2 bridge context for %ux%u -> %ux%u", snap.renderWidth, snap.renderHeight,
                     snap.displayWidth, snap.displayHeight);
-    return true;
+    return selected;
 }
 } // namespace
+
+PrepareResult Prepare()
+{
+    std::lock_guard lock(g_clientMutex);
+    if (EnsureShimLoadedLocked()) return PrepareResult::Ready;
+#ifdef RE_BRIDGE_UNIVERSAL
+    if (g_permanentConflict) return PrepareResult::Conflict;
+#endif
+    return PrepareResult::Retry;
+}
+
+bool IsReady()
+{
+    return g_ready.load(std::memory_order_acquire);
+}
 
 bool Dispatch(ID3D12Device* device, ID3D12GraphicsCommandList* commandList, const bridge::re4::NativeFrameSnapshot& snap)
 {
@@ -210,7 +338,8 @@ bool Dispatch(ID3D12Device* device, ID3D12GraphicsCommandList* commandList, cons
     std::lock_guard lock(g_clientMutex);
     if (!EnsureShimLoadedLocked())
         return false;
-    if (!EnsureContextLocked(device, snap))
+    auto* state = EnsureContextLocked(device, snap);
+    if (!state)
         return false;
 
     ffx_abi::FfxFsr2DispatchDescription dd {};
@@ -231,15 +360,15 @@ bool Dispatch(ID3D12Device* device, ID3D12GraphicsCommandList* commandList, cons
     dd.sharpness = 0.0f;
     dd.frameTimeDelta = snap.deltaTimeSeconds * 1000.0f;
     dd.preExposure = 1.0f;
-    dd.reset = g_forceReset || snap.reset;
+    dd.reset = state->reset || snap.reset;
     dd.cameraNear = snap.cameraNear;
     dd.cameraFar = snap.cameraFar;
     dd.cameraFovAngleVertical = 2.0f * std::atan(snap.tanHalfFov);
 
-    const auto rc = g_pfnDispatch(&g_context, &dd);
+    const auto rc = g_pfnDispatch(&state->context, &dd);
     if (rc == ffx_abi::FFX_OK)
     {
-        g_forceReset = false;
+        state->reset = false;
         static std::atomic_flag loggedOk {};
         if (!loggedOk.test_and_set())
             BRIDGE_LOG_INFO("Standard OptiScaler evaluated %ux%u -> %ux%u via ffxFsr2ContextDispatch!",
@@ -247,7 +376,7 @@ bool Dispatch(ID3D12Device* device, ID3D12GraphicsCommandList* commandList, cons
         return true;
     }
 
-    g_forceReset = true;
+    state->reset = true;
     static std::atomic_flag loggedFail {};
     if (!loggedFail.test_and_set())
         BRIDGE_LOG_WARN("ffxFsr2ContextDispatch returned 0x%08X (OptiScaler inactive or failed); keeping native FSR 2",
@@ -258,10 +387,11 @@ bool Dispatch(ID3D12Device* device, ID3D12GraphicsCommandList* commandList, cons
 void Shutdown()
 {
     std::lock_guard lock(g_clientMutex);
-    if (g_contextCreated && g_pfnDestroy != nullptr)
+    g_ready.store(false, std::memory_order_release);
+    for (auto& state : g_contexts)
     {
-        g_pfnDestroy(&g_context);
-        g_contextCreated = false;
+        if (state.created && g_pfnDestroy != nullptr) g_pfnDestroy(&state.context);
+        state = {};
     }
 }
 } // namespace bridge::fsr2

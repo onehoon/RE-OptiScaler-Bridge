@@ -2,6 +2,10 @@
 
 #include "frame_snapshot.h"
 #include "fsr2_client.h"
+#include "bridge_fallback.h"
+#ifdef RE_BRIDGE_UNIVERSAL
+#include "re8_compute_bindings.h"
+#endif
 #include "log.h"
 #include "mip_bias.h"
 #include "mv_convert.h"
@@ -78,6 +82,14 @@ std::atomic<bool> g_hooksActive { false };
 std::atomic<bool> g_upscalerActive { false };
 std::atomic<bool> g_optiScalerFailed { false };
 std::atomic<bool> g_sawRcas { false };
+
+bool CanUseBridge()
+{
+#ifdef RE_BRIDGE_UNIVERSAL
+    if (!bridge::fsr2::IsReady()) return false;
+#endif
+    return !g_optiScalerFailed.load(std::memory_order_acquire);
+}
 std::atomic<bool> g_pendingReset { false };
 std::atomic<uint64_t> g_taaFrame { 0 };
 std::atomic<uint64_t> g_lastFsrFrame { 0 };
@@ -96,6 +108,9 @@ struct CmdListState
     ID3D12RootSignature* computeRootSig = nullptr;
     std::array<ID3D12DescriptorHeap*, 2> heaps {};
     UINT heapCount = 0;
+#ifdef RE_BRIDGE_UNIVERSAL
+    ComputeBindings bindings;
+#endif
 };
 
 std::shared_mutex g_cmdMutex;
@@ -161,6 +176,23 @@ SetDescriptorHeapsFn o_SetDescriptorHeaps = nullptr;
 SetComputeRootSignatureFn o_SetComputeRootSignature = nullptr;
 DispatchFn o_Dispatch = nullptr;
 ResetFn o_Reset = nullptr;
+#ifdef RE_BRIDGE_UNIVERSAL
+constexpr GUID kRootLayoutTag { 0x3f0a2751, 0x337b, 0x4cab, { 0x98, 0x0d, 0x76, 0x4e, 0x2b, 0x0c, 0x42, 0x61 } };
+using CreateRootSignatureFn = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, UINT, const void*, SIZE_T, REFIID, void**);
+using SetRootTableFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, D3D12_GPU_DESCRIPTOR_HANDLE);
+using SetRootConstantFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, UINT, UINT);
+using SetRootConstantsFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, UINT, const void*, UINT);
+using SetRootDescriptorFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, D3D12_GPU_VIRTUAL_ADDRESS);
+using ClearStateFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12PipelineState*);
+using ExecuteBundleFn = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12GraphicsCommandList*);
+ClearStateFn o_ClearState = nullptr;
+ExecuteBundleFn o_ExecuteBundle = nullptr;
+CreateRootSignatureFn o_CreateRootSignature = nullptr;
+SetRootTableFn o_SetRootTable = nullptr;
+SetRootConstantFn o_SetRootConstant = nullptr;
+SetRootConstantsFn o_SetRootConstants = nullptr;
+SetRootDescriptorFn o_SetRootCBV = nullptr, o_SetRootSRV = nullptr, o_SetRootUAV = nullptr;
+#endif
 
 std::atomic<bool> g_deviceHooked { false };
 std::atomic<bool> g_cmdListHooked { false };
@@ -374,15 +406,17 @@ void Hook_ExecuteFsr1Rcas(uintptr_t renderOutput, uintptr_t renderCtx, void* inp
                           uint8_t isHdr10)
 {
     g_sawRcas.store(true, std::memory_order_release);
-    if (!g_optiScalerFailed.load(std::memory_order_acquire) && g_pendingEasu.valid &&
+    if (CanUseBridge() && g_pendingEasu.valid &&
         g_pendingEasu.renderOutput == renderOutput)
     {
         Re8FrameEntry entry {};
         if (TryCaptureFrameSafe(renderOutput, g_pendingEasu.colorSrv, outputUav, entry))
         {
-            bridge::mip_bias::Update(entry.snap.renderWidth, entry.snap.displayWidth);
             g_lastFsrFrame.store(g_taaFrame.load(std::memory_order_relaxed), std::memory_order_release);
+#ifndef RE_BRIDGE_UNIVERSAL
+            bridge::mip_bias::Update(entry.snap.renderWidth, entry.snap.displayWidth);
             g_upscalerActive.store(true, std::memory_order_release);
+#endif
             std::lock_guard lock(g_queueMutex);
             if (g_frameQueue.size() >= 8)
                 g_frameQueue.pop_front();
@@ -474,6 +508,106 @@ void TagRe8Pso(const D3D12_SHADER_BYTECODE& cs, REFIID riid, void** ppPipelineSt
     }
 }
 
+#ifdef RE_BRIDGE_UNIVERSAL
+HRESULT STDMETHODCALLTYPE hkCreateRootSignature(ID3D12Device* dev, UINT mask, const void* data, SIZE_T size,
+                                                  REFIID riid, void** result)
+{
+    const HRESULT hr = o_CreateRootSignature(dev, mask, data, size, riid, result);
+    if (FAILED(hr) || !result || !*result || !data) return hr;
+
+    ComPtr<ID3D12VersionedRootSignatureDeserializer> deserializer;
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* desc = nullptr;
+    if (FAILED(D3D12CreateVersionedRootSignatureDeserializer(data, size, IID_PPV_ARGS(&deserializer))) ||
+        FAILED(deserializer->GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_0, &desc)) || !desc)
+        return hr;
+    const auto& src = desc->Desc_1_0;
+    if (src.NumParameters > 64) return hr;
+    RootLayout layout {};
+    layout.count = src.NumParameters;
+    for (UINT i = 0; i < layout.count; ++i)
+    {
+        const auto& param = src.pParameters[i];
+        layout.parameters[i].type = param.ParameterType;
+        switch (param.ParameterType)
+        {
+        case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS:
+            layout.parameters[i].count = param.Constants.Num32BitValues;
+            if (!layout.parameters[i].count || layout.parameters[i].count > 64) return hr;
+            break;
+        case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE:
+        case D3D12_ROOT_PARAMETER_TYPE_CBV:
+        case D3D12_ROOT_PARAMETER_TYPE_SRV:
+        case D3D12_ROOT_PARAMETER_TYPE_UAV: break;
+        default: return hr;
+        }
+    }
+    ComPtr<ID3D12RootSignature> signature;
+    if (SUCCEEDED(static_cast<IUnknown*>(*result)->QueryInterface(IID_PPV_ARGS(&signature))) && signature)
+        signature->SetPrivateData(kRootLayoutTag, sizeof(layout), &layout);
+    return hr;
+}
+
+void InvalidateBindings(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pso)
+{
+    if (g_inBridgeEval || !list) return;
+    auto* state = GetCmdStateFast(list);
+    state->pso = pso;
+    state->computeRootSig = nullptr;
+    state->heapCount = 0;
+    state->bindings.SetLayout(nullptr);
+}
+
+void STDMETHODCALLTYPE hkClearState(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pso)
+{
+    o_ClearState(list, pso);
+    InvalidateBindings(list, pso);
+}
+
+void STDMETHODCALLTYPE hkExecuteBundle(ID3D12GraphicsCommandList* list, ID3D12GraphicsCommandList* bundle)
+{
+    o_ExecuteBundle(list, bundle);
+    // Bundles can change inherited bindings without calls on the parent list.
+    InvalidateBindings(list, nullptr);
+}
+
+void STDMETHODCALLTYPE hkSetRootTable(ID3D12GraphicsCommandList* list, UINT index, D3D12_GPU_DESCRIPTOR_HANDLE handle)
+{
+    if (!g_inBridgeEval && list) GetCmdStateFast(list)->bindings.SetTable(index, handle);
+    o_SetRootTable(list, index, handle);
+}
+
+void STDMETHODCALLTYPE hkSetRootConstant(ID3D12GraphicsCommandList* list, UINT index, UINT value, UINT offset)
+{
+    if (!g_inBridgeEval && list) GetCmdStateFast(list)->bindings.SetConstants(index, 1, &value, offset);
+    o_SetRootConstant(list, index, value, offset);
+}
+
+void STDMETHODCALLTYPE hkSetRootConstants(ID3D12GraphicsCommandList* list, UINT index, UINT count,
+                                          const void* data, UINT offset)
+{
+    if (!g_inBridgeEval && list) GetCmdStateFast(list)->bindings.SetConstants(index, count, data, offset);
+    o_SetRootConstants(list, index, count, data, offset);
+}
+
+void STDMETHODCALLTYPE hkSetRootCBV(ID3D12GraphicsCommandList* list, UINT index, D3D12_GPU_VIRTUAL_ADDRESS address)
+{
+    if (!g_inBridgeEval && list) GetCmdStateFast(list)->bindings.SetDescriptor(index, D3D12_ROOT_PARAMETER_TYPE_CBV, address);
+    o_SetRootCBV(list, index, address);
+}
+
+void STDMETHODCALLTYPE hkSetRootSRV(ID3D12GraphicsCommandList* list, UINT index, D3D12_GPU_VIRTUAL_ADDRESS address)
+{
+    if (!g_inBridgeEval && list) GetCmdStateFast(list)->bindings.SetDescriptor(index, D3D12_ROOT_PARAMETER_TYPE_SRV, address);
+    o_SetRootSRV(list, index, address);
+}
+
+void STDMETHODCALLTYPE hkSetRootUAV(ID3D12GraphicsCommandList* list, UINT index, D3D12_GPU_VIRTUAL_ADDRESS address)
+{
+    if (!g_inBridgeEval && list) GetCmdStateFast(list)->bindings.SetDescriptor(index, D3D12_ROOT_PARAMETER_TYPE_UAV, address);
+    o_SetRootUAV(list, index, address);
+}
+#endif
+
 void STDMETHODCALLTYPE hkSetPipelineState(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pso)
 {
     if (!g_inBridgeEval && list != nullptr)
@@ -487,6 +621,12 @@ void STDMETHODCALLTYPE hkSetDescriptorHeaps(ID3D12GraphicsCommandList* list, UIN
     if (!g_inBridgeEval && list != nullptr)
     {
         auto* st = GetCmdStateFast(list);
+#ifdef RE_BRIDGE_UNIVERSAL
+        bool changed = count != st->heapCount;
+        for (UINT i = 0; i < std::min<UINT>(count, 2); ++i)
+            if (!heaps || st->heaps[i] != heaps[i]) changed = true;
+        if (changed) st->bindings.HeapsChanged();
+#endif
         st->heapCount = std::min<UINT>(count, 2);
         for (UINT i = 0; i < st->heapCount; ++i)
             st->heaps[i] = (heaps != nullptr) ? heaps[i] : nullptr;
@@ -497,7 +637,20 @@ void STDMETHODCALLTYPE hkSetDescriptorHeaps(ID3D12GraphicsCommandList* list, UIN
 void STDMETHODCALLTYPE hkSetComputeRootSignature(ID3D12GraphicsCommandList* list, ID3D12RootSignature* rootSig)
 {
     if (!g_inBridgeEval && list != nullptr)
-        GetCmdStateFast(list)->computeRootSig = rootSig;
+    {
+        auto* st = GetCmdStateFast(list);
+#ifdef RE_BRIDGE_UNIVERSAL
+        if (st->computeRootSig != rootSig)
+        {
+            RootLayout layout {};
+            UINT size = sizeof(layout);
+            const bool known = rootSig && SUCCEEDED(rootSig->GetPrivateData(kRootLayoutTag, &size, &layout)) &&
+                size == sizeof(layout);
+            st->bindings.SetLayout(known ? &layout : nullptr);
+        }
+#endif
+        st->computeRootSig = rootSig;
+    }
     o_SetComputeRootSignature(list, rootSig);
 }
 
@@ -511,24 +664,36 @@ HRESULT STDMETHODCALLTYPE hkReset(ID3D12GraphicsCommandList* list, ID3D12Command
         st->pso = initPso;
         st->computeRootSig = nullptr;
         st->heapCount = 0;
+#ifdef RE_BRIDGE_UNIVERSAL
+        st->bindings.SetLayout(nullptr);
+#endif
     }
     return hr;
 }
 
 void STDMETHODCALLTYPE hkDispatch(ID3D12GraphicsCommandList* list, UINT x, UINT y, UINT z)
 {
+#ifdef RE_BRIDGE_UNIVERSAL
+    bool replaced = false;
+#endif
     if (!g_inBridgeEval && list != nullptr)
     {
         const CmdListState* state = GetCmdStateFast(list);
         const Re8Pass pass = GetRe8PassFast(state->pso);
         if (pass == Re8Pass::Easu)
         {
+#ifndef RE_BRIDGE_UNIVERSAL
             if (g_sawRcas.load(std::memory_order_acquire) && g_upscalerActive.load(std::memory_order_acquire) &&
                 !g_optiScalerFailed.load(std::memory_order_acquire))
             {
                 // Skip native FSR 1.0 EASU; OptiScaler will run at RCAS directly into the Linear HDR output.
                 return;
             }
+#else
+            // Keep this frame's EASU output available if the later replacement fails.
+            o_Dispatch(list, x, y, z);
+            return;
+#endif
         }
         else if (pass == Re8Pass::Rcas)
         {
@@ -544,67 +709,110 @@ void STDMETHODCALLTYPE hkDispatch(ID3D12GraphicsCommandList* list, UINT x, UINT 
                 }
             }
 
+#ifdef RE_BRIDGE_UNIVERSAL
+            const bool complete = state->pso && state->computeRootSig && state->heapCount <= 2 &&
+                state->bindings.Complete(state->heapCount > 0);
+            if (!complete)
+            {
+                if (g_upscalerActive.exchange(false, std::memory_order_acq_rel)) bridge::mip_bias::Reset();
+                o_Dispatch(list, x, y, z);
+                return;
+            }
+#endif
             if (haveEntry && entry.snap.color && entry.snap.output && entry.snap.depth && entry.snap.motion)
             {
                 ComPtr<ID3D12Device> device;
                 if (SUCCEEDED(list->GetDevice(IID_PPV_ARGS(&device))) && device)
                 {
+#ifdef RE_BRIDGE_UNIVERSAL
+                    const CmdListState saved = *state;
+#endif
                     g_inBridgeEval = true;
 
-                    ID3D12Resource* rawVel = entry.snap.motion.Get();
-                    ID3D12Resource* convVel = bridge::mv::ConvertVelocityToR16G16Float(
-                        device.Get(), list, rawVel, entry.deltaJitterNdcX, entry.deltaJitterNdcY);
-                    if (convVel != nullptr)
-                        entry.snap.motion = convVel;
+                    auto evaluate = [&] {
+                        ID3D12Resource* rawVel = entry.snap.motion.Get();
+                        ID3D12Resource* convVel = bridge::mv::ConvertVelocityToR16G16Float(
+                            device.Get(), list, rawVel, entry.deltaJitterNdcX, entry.deltaJitterNdcY);
+                        if (convVel != nullptr)
+                            entry.snap.motion = convVel;
 
-                    static std::atomic<uint32_t> loggedFrames { 0 };
-                    const uint32_t idx = loggedFrames.fetch_add(1, std::memory_order_relaxed);
-                    if (idx == 0)
-                    {
-                        const auto cd = entry.snap.color->GetDesc();
-                        const auto od = entry.snap.output->GetDesc();
-                        const auto dd = entry.snap.depth->GetDesc();
-                        const auto vd = rawVel->GetDesc();
-                        const auto cvd = entry.snap.motion->GetDesc();
-                        BRIDGE_LOG_INFO("RE8 FSR1->FSR2 resources: Color=%llux%u(fmt=%d) Output=%llux%u(fmt=%d) "
-                                        "Depth=%llux%u(fmt=%d) RawVel=%llux%u(fmt=%d) ConvVel=%llux%u(fmt=%d)",
-                                        static_cast<unsigned long long>(cd.Width), cd.Height,
-                                        static_cast<int>(cd.Format), static_cast<unsigned long long>(od.Width),
-                                        od.Height, static_cast<int>(od.Format),
-                                        static_cast<unsigned long long>(dd.Width), dd.Height,
-                                        static_cast<int>(dd.Format), static_cast<unsigned long long>(vd.Width),
-                                        vd.Height, static_cast<int>(vd.Format),
-                                        static_cast<unsigned long long>(cvd.Width), cvd.Height,
-                                        static_cast<int>(cvd.Format));
-                    }
-                    if (idx < 8)
-                    {
-                        BRIDGE_LOG_INFO("RE8 frame %u: render=%ux%u display=%ux%u jitter=(%.4f,%.4f) "
-                                        "dJitterNdc=(%.6f,%.6f) tanHalfFov=%.4f near=%.4f far=%.1f",
-                                        idx, entry.snap.renderWidth, entry.snap.renderHeight, entry.snap.displayWidth,
-                                        entry.snap.displayHeight, entry.snap.jitterX, entry.snap.jitterY,
-                                        entry.deltaJitterNdcX, entry.deltaJitterNdcY, entry.snap.tanHalfFov,
-                                        entry.snap.cameraNear, entry.snap.cameraFar);
-                    }
+                        static std::atomic<uint32_t> loggedFrames { 0 };
+                        const uint32_t idx = loggedFrames.fetch_add(1, std::memory_order_relaxed);
+                        if (idx == 0)
+                        {
+                            const auto cd = entry.snap.color->GetDesc();
+                            const auto od = entry.snap.output->GetDesc();
+                            const auto dd = entry.snap.depth->GetDesc();
+                            const auto vd = rawVel->GetDesc();
+                            const auto cvd = entry.snap.motion->GetDesc();
+                            BRIDGE_LOG_INFO("RE8 FSR1->FSR2 resources: Color=%llux%u(fmt=%d) Output=%llux%u(fmt=%d) "
+                                            "Depth=%llux%u(fmt=%d) RawVel=%llux%u(fmt=%d) ConvVel=%llux%u(fmt=%d)",
+                                            static_cast<unsigned long long>(cd.Width), cd.Height,
+                                            static_cast<int>(cd.Format), static_cast<unsigned long long>(od.Width),
+                                            od.Height, static_cast<int>(od.Format),
+                                            static_cast<unsigned long long>(dd.Width), dd.Height,
+                                            static_cast<int>(dd.Format), static_cast<unsigned long long>(vd.Width),
+                                            vd.Height, static_cast<int>(vd.Format),
+                                            static_cast<unsigned long long>(cvd.Width), cvd.Height,
+                                            static_cast<int>(cvd.Format));
+                        }
+                        if (idx < 8)
+                        {
+                            BRIDGE_LOG_INFO("RE8 frame %u: render=%ux%u display=%ux%u jitter=(%.4f,%.4f) "
+                                            "dJitterNdc=(%.6f,%.6f) tanHalfFov=%.4f near=%.4f far=%.1f",
+                                            idx, entry.snap.renderWidth, entry.snap.renderHeight, entry.snap.displayWidth,
+                                            entry.snap.displayHeight, entry.snap.jitterX, entry.snap.jitterY,
+                                            entry.deltaJitterNdcX, entry.deltaJitterNdcY, entry.snap.tanHalfFov,
+                                            entry.snap.cameraNear, entry.snap.cameraFar);
+                        }
 
-                    const bool ok = bridge::fsr2::Dispatch(device.Get(), list, entry.snap);
+                        return bridge::fsr2::Dispatch(device.Get(), list, entry.snap);
+                    };
+#ifdef RE_BRIDGE_UNIVERSAL
+                    const bool ok = EvaluateWithRestoredBindings(list, saved.heapCount, saved.heaps.data(),
+                        saved.computeRootSig, saved.pso, saved.bindings, evaluate);
+#else
+                    const bool ok = evaluate();
                     if (state->heapCount > 0)
                         o_SetDescriptorHeaps(list, state->heapCount, state->heaps.data());
                     if (state->computeRootSig != nullptr && o_SetComputeRootSignature != nullptr)
                         o_SetComputeRootSignature(list, state->computeRootSig);
                     if (state->pso != nullptr && o_SetPipelineState != nullptr)
                         o_SetPipelineState(list, state->pso);
+#endif
 
                     g_inBridgeEval = false;
 
                     if (ok)
+                    {
+#ifdef RE_BRIDGE_UNIVERSAL
+                        bridge::mip_bias::Update(entry.snap.renderWidth, entry.snap.displayWidth);
+                        g_upscalerActive.store(true, std::memory_order_release);
+                        replaced = true;
+#else
                         return;
-                    g_optiScalerFailed.store(true, std::memory_order_release);
+#endif
+                    }
+                    else
+                    {
+                        g_optiScalerFailed.store(true, std::memory_order_release);
+                        if (g_upscalerActive.exchange(false, std::memory_order_acq_rel))
+                            bridge::mip_bias::Reset();
+                    }
                 }
             }
+#ifdef RE_BRIDGE_UNIVERSAL
+            // An empty queue or unavailable device also leaves native RCAS in charge.
+            if (!replaced && g_upscalerActive.exchange(false, std::memory_order_acq_rel))
+                bridge::mip_bias::Reset();
+#endif
         }
     }
+#ifdef RE_BRIDGE_UNIVERSAL
+    bridge::RunNativeUnlessReplaced(replaced, [&] { o_Dispatch(list, x, y, z); });
+#else
     o_Dispatch(list, x, y, z);
+#endif
 }
 
 void EnsureCmdListHooked(ID3D12GraphicsCommandList* list)
@@ -618,6 +826,16 @@ void EnsureCmdListHooked(ID3D12GraphicsCommandList* list)
     o_SetPipelineState = reinterpret_cast<SetPipelineStateFn>(vtbl[25]);
     o_SetDescriptorHeaps = reinterpret_cast<SetDescriptorHeapsFn>(vtbl[28]);
     o_SetComputeRootSignature = reinterpret_cast<SetComputeRootSignatureFn>(vtbl[29]);
+#ifdef RE_BRIDGE_UNIVERSAL
+    o_ClearState = reinterpret_cast<ClearStateFn>(vtbl[11]);
+    o_ExecuteBundle = reinterpret_cast<ExecuteBundleFn>(vtbl[27]);
+    o_SetRootTable = reinterpret_cast<SetRootTableFn>(vtbl[31]);
+    o_SetRootConstant = reinterpret_cast<SetRootConstantFn>(vtbl[33]);
+    o_SetRootConstants = reinterpret_cast<SetRootConstantsFn>(vtbl[35]);
+    o_SetRootCBV = reinterpret_cast<SetRootDescriptorFn>(vtbl[37]);
+    o_SetRootSRV = reinterpret_cast<SetRootDescriptorFn>(vtbl[39]);
+    o_SetRootUAV = reinterpret_cast<SetRootDescriptorFn>(vtbl[41]);
+#endif
 
     DetourTransactionBegin();
     DetourUpdateThread(GetCurrentThread());
@@ -626,6 +844,16 @@ void EnsureCmdListHooked(ID3D12GraphicsCommandList* list)
     DetourAttach(reinterpret_cast<PVOID*>(&o_SetPipelineState), hkSetPipelineState);
     DetourAttach(reinterpret_cast<PVOID*>(&o_SetDescriptorHeaps), hkSetDescriptorHeaps);
     DetourAttach(reinterpret_cast<PVOID*>(&o_SetComputeRootSignature), hkSetComputeRootSignature);
+#ifdef RE_BRIDGE_UNIVERSAL
+    DetourAttach(reinterpret_cast<PVOID*>(&o_ClearState), hkClearState);
+    DetourAttach(reinterpret_cast<PVOID*>(&o_ExecuteBundle), hkExecuteBundle);
+    DetourAttach(reinterpret_cast<PVOID*>(&o_SetRootTable), hkSetRootTable);
+    DetourAttach(reinterpret_cast<PVOID*>(&o_SetRootConstant), hkSetRootConstant);
+    DetourAttach(reinterpret_cast<PVOID*>(&o_SetRootConstants), hkSetRootConstants);
+    DetourAttach(reinterpret_cast<PVOID*>(&o_SetRootCBV), hkSetRootCBV);
+    DetourAttach(reinterpret_cast<PVOID*>(&o_SetRootSRV), hkSetRootSRV);
+    DetourAttach(reinterpret_cast<PVOID*>(&o_SetRootUAV), hkSetRootUAV);
+#endif
     if (DetourTransactionCommit() == NO_ERROR)
         BRIDGE_LOG_INFO("Hooked RE8 ID3D12GraphicsCommandList vtable");
     else
@@ -654,7 +882,13 @@ HRESULT STDMETHODCALLTYPE hkCreateCommandList(ID3D12Device* dev, UINT nodeMask, 
         else
             static_cast<IUnknown*>(*ppCmdList)->QueryInterface(IID_PPV_ARGS(&cl));
         if (cl)
+        {
             EnsureCmdListHooked(cl.Get());
+#ifdef RE_BRIDGE_UNIVERSAL
+            // A newly allocated command list can reuse a previous address.
+            InvalidateBindings(cl.Get(), initPso);
+#endif
+        }
     }
     return hr;
 }
@@ -666,11 +900,17 @@ void EnsureDeviceHooked(ID3D12Device* dev)
 
     auto** vtbl = *reinterpret_cast<void***>(dev);
     o_CreateComputePSO = reinterpret_cast<CreateComputePSOFn>(vtbl[11]);
+#ifdef RE_BRIDGE_UNIVERSAL
+    o_CreateRootSignature = reinterpret_cast<CreateRootSignatureFn>(vtbl[16]);
+#endif
     o_CreateCommandList = reinterpret_cast<CreateCommandListFn>(vtbl[12]);
 
     DetourTransactionBegin();
     DetourUpdateThread(GetCurrentThread());
     DetourAttach(reinterpret_cast<PVOID*>(&o_CreateComputePSO), hkCreateComputePSO);
+#ifdef RE_BRIDGE_UNIVERSAL
+    DetourAttach(reinterpret_cast<PVOID*>(&o_CreateRootSignature), hkCreateRootSignature);
+#endif
     DetourAttach(reinterpret_cast<PVOID*>(&o_CreateCommandList), hkCreateCommandList);
     if (DetourTransactionCommit() == NO_ERROR)
     {

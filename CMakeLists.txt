@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(RE4_FSR2_OptiScaler_Bridge LANGUAGES CXX)
+enable_language(RC)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -29,6 +30,12 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(detours_src)
 
+configure_file(src/universal/licenses.rc.in ${CMAKE_CURRENT_BINARY_DIR}/licenses.rc @ONLY)
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE" bridge_license)
+file(READ "${detours_src_SOURCE_DIR}/LICENSE.md" detours_license)
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/universal-license-notices.txt"
+    "REUpscalerBridge\n${bridge_license}\nMicrosoft Detours\n${detours_license}")
+
 add_library(detours STATIC
     ${detours_src_SOURCE_DIR}/src/detours.cpp
     ${detours_src_SOURCE_DIR}/src/modules.cpp
@@ -46,6 +53,7 @@ target_compile_options(detours PRIVATE /W0)
 # ---------------------------------------------------------------------------
 add_library(ffx_fsr2_api_x64 SHARED
     src/ffx_fsr2_api_x64/ffx_fsr2_api_x64.cpp
+    ${CMAKE_CURRENT_BINARY_DIR}/licenses.rc
 )
 target_include_directories(ffx_fsr2_api_x64 PRIVATE include)
 # CRITICAL: disable ICF so all 5 exported stubs keep unique addresses and >=16B
@@ -194,3 +202,28 @@ target_include_directories(bridge_tests PRIVATE include src/bridge)
 target_link_libraries(bridge_tests PRIVATE d3d12)
 target_compile_options(bridge_tests PRIVATE /W4)
 add_test(NAME bridge_tests COMMAND bridge_tests $<TARGET_FILE:ffx_fsr2_api_x64>)
+
+# Universal OptiScaler ASI. Legacy targets remain available for backports.
+add_library(REUpscalerBridge SHARED
+    src/universal/UniversalEntry.cpp
+    ${CMAKE_CURRENT_BINARY_DIR}/licenses.rc
+    src/bridge/log.cpp src/bridge/re4_engine.cpp src/bridge/re_dx12_engine.cpp
+    src/bridge/re8_engine.cpp src/bridge/dmc5_engine.cpp src/bridge/mv_convert.cpp
+    src/bridge/mip_bias.cpp src/bridge/fsr2_client.cpp src/bridge/d3d12_bridge.cpp
+)
+target_include_directories(REUpscalerBridge PRIVATE include src/bridge src/universal)
+target_compile_definitions(REUpscalerBridge PRIVATE RE_BRIDGE_UNIVERSAL)
+target_compile_options(REUpscalerBridge PRIVATE /W4 /EHa)
+target_link_libraries(REUpscalerBridge PRIVATE detours d3d12 dxgi)
+set_target_properties(REUpscalerBridge PROPERTIES SUFFIX ".asi")
+add_executable(router_tests tests/router_tests.cpp)
+target_include_directories(router_tests PRIVATE src/universal)
+add_test(NAME router_tests COMMAND router_tests)
+
+add_executable(re8_binding_gpu_tests
+    tests/re8_binding_gpu_tests.cpp src/bridge/mv_convert.cpp src/bridge/log.cpp)
+target_include_directories(re8_binding_gpu_tests PRIVATE src/bridge)
+target_link_libraries(re8_binding_gpu_tests PRIVATE d3d12 dxgi d3dcompiler)
+target_compile_options(re8_binding_gpu_tests PRIVATE /W4)
+add_test(NAME re8_binding_gpu_tests COMMAND re8_binding_gpu_tests)
+set_tests_properties(re8_binding_gpu_tests PROPERTIES SKIP_RETURN_CODE 77)

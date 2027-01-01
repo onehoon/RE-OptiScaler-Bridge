@@ -2,6 +2,7 @@
 
 #include "frame_snapshot.h"
 #include "fsr2_client.h"
+#include "bridge_fallback.h"
 #include "log.h"
 #include "mip_bias.h"
 #include "mv_convert.h"
@@ -208,6 +209,19 @@ PsoSet g_bloomExtractPsos;
 std::atomic<bool> g_hooksActive { false };
 std::atomic<bool> g_upscalerActive { false };
 std::atomic<bool> g_optiScalerFailed { false };
+#ifdef RE_BRIDGE_UNIVERSAL
+std::atomic<bool> g_gameDx12 { false };
+#endif
+
+bool CanUseDmc5Bridge()
+{
+#ifdef RE_BRIDGE_UNIVERSAL
+    return bridge::CanUseDmc5Bridge(g_gameDx12.load(std::memory_order_acquire), bridge::fsr2::IsReady(),
+                                    g_optiScalerFailed.load(std::memory_order_acquire));
+#else
+    return !g_optiScalerFailed.load(std::memory_order_acquire);
+#endif
+}
 std::atomic<uint64_t> g_taaFrame { 0 };
 std::atomic<uint64_t> g_lastUpscaleFrame { 0 };
 // When > 0, an intermediate post-ToneMapping pass (such as the ESC pause-menu blur PSO 1416)
@@ -395,11 +409,19 @@ float g_customImageQualityScale = 0.0f;
 
 float LoadCustomImageQualityScale()
 {
+#ifdef RE_BRIDGE_UNIVERSAL
+    // Preserve the standalone configuration location beside the game executable.
+    HMODULE selfMod = nullptr;
+#else
     wchar_t path[MAX_PATH] {};
     HMODULE selfMod = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                             reinterpret_cast<LPCWSTR>(&LoadCustomImageQualityScale), &selfMod))
         return 0.0f;
+#endif
+#ifdef RE_BRIDGE_UNIVERSAL
+    wchar_t path[MAX_PATH] {};
+#endif
     const DWORD len = GetModuleFileNameW(selfMod, path, MAX_PATH);
     if (len == 0 || len >= MAX_PATH)
         return 0.0f;
@@ -416,34 +438,15 @@ float LoadCustomImageQualityScale()
     return 0.0f;
 }
 
-float MapDmc5ImageQualityRate(float rate)
-{
-    if (!(rate > 0.1f && rate < 0.999f))
-        return rate;
-    if (g_customImageQualityScale >= 0.33f && g_customImageQualityScale <= 0.99f)
-        return g_customImageQualityScale;
-    // Map DMC5's 5 discrete 10% menu slots (<100%) to the 5 standard DLSS/FSR2 quality presets:
-    //   50% -> 33.3% (Ultra Performance, 1/3.0)
-    //   60% -> 50.0% (Performance,       1/2.0)
-    //   70% -> 58.8% (Balanced,          1/1.7)
-    //   80% -> 66.7% (Quality,           1/1.5 -> exact 1280x720 at 1080p)
-    //   90% -> 76.9% (Ultra Quality,     1/1.3)
-    if (std::fabs(rate - 0.50f) < 0.01f)
-        return 1.0f / 3.0f;
-    if (std::fabs(rate - 0.60f) < 0.01f)
-        return 0.50f;
-    if (std::fabs(rate - 0.70f) < 0.01f)
-        return 1.0f / 1.7f;
-    if (std::fabs(rate - 0.80f) < 0.01f)
-        return 1.0f / 1.5f;
-    if (std::fabs(rate - 0.90f) < 0.01f)
-        return 1.0f / 1.3f;
-    return rate;
-}
 
 void __fastcall Hook_SetImageQualityRate(uintptr_t renderOutput, float rate)
 {
-    const float mapped = MapDmc5ImageQualityRate(rate);
+    if (!CanUseDmc5Bridge())
+    {
+        g_origSetImageQualityRate(renderOutput, rate);
+        return;
+    }
+    const float mapped = bridge::MapDmc5ImageQualityRate(rate, g_customImageQualityScale);
     if (std::fabs(mapped - rate) > 0.0001f)
     {
         static float lastLoggedIn = -1.0f;
@@ -618,7 +621,7 @@ void PatchDmc5MessageTableSafe(uintptr_t msgResource)
 uint64_t __fastcall Hook_DeserializeMsg(uintptr_t msgResource, uintptr_t streamPtr)
 {
     const uint64_t ret = g_origDeserializeMsg(msgResource, streamPtr);
-    if ((ret & 0xFFu) != 0)
+    if ((ret & 0xFFu) != 0 && CanUseDmc5Bridge())
         PatchDmc5MessageTableSafe(msgResource);
     return ret;
 }
@@ -859,15 +862,16 @@ bool TryCaptureFrameSafe(uintptr_t renderOutput, uint32_t pingPongIdx, Dmc5Frame
 
 void __fastcall Hook_UpscalePass(uintptr_t renderOutput, uintptr_t renderCtx, uint8_t earlyFlag, uint32_t pingPongIdx)
 {
-    if (!g_optiScalerFailed.load(std::memory_order_acquire))
+    if (CanUseDmc5Bridge())
     {
         Dmc5FrameEntry entry {};
         if (TryCaptureFrameSafe(renderOutput, pingPongIdx, entry))
         {
+#ifndef RE_BRIDGE_UNIVERSAL
             bridge::mip_bias::Update(entry.snap.renderWidth, entry.snap.displayWidth);
-
             g_lastUpscaleFrame.store(g_taaFrame.load(std::memory_order_relaxed), std::memory_order_release);
             g_upscalerActive.store(true, std::memory_order_release);
+#endif
             std::lock_guard lock(g_queueMutex);
             if (g_frameQueue.size() >= 8)
                 g_frameQueue.pop_front();
@@ -891,7 +895,7 @@ void __fastcall Hook_TaaPass(uintptr_t toneMapImpl, uintptr_t renderCtx, uint32_
             bridge::mip_bias::Reset();
     }
 
-    if (g_upscalerActive.load(std::memory_order_acquire) && !g_optiScalerFailed.load(std::memory_order_acquire) &&
+    if (g_upscalerActive.load(std::memory_order_acquire) && CanUseDmc5Bridge() &&
         toneMapImpl != 0)
     {
         auto* taaMode = reinterpret_cast<int32_t*>(toneMapImpl + 0x18c);
@@ -906,7 +910,7 @@ void __fastcall Hook_TaaPass(uintptr_t toneMapImpl, uintptr_t renderCtx, uint32_
 
 float __fastcall Hook_GetJitterScale(uintptr_t toneMapComponent)
 {
-    if (g_upscalerActive.load(std::memory_order_acquire) && !g_optiScalerFailed.load(std::memory_order_acquire))
+    if (g_upscalerActive.load(std::memory_order_acquire) && CanUseDmc5Bridge())
         return 2.0f;
     return g_origGetJitterScale(toneMapComponent);
 }
@@ -1245,6 +1249,11 @@ void STDMETHODCALLTYPE hkDrawInstanced(ID3D12GraphicsCommandList* list, UINT ver
 
                     if (ok && runNativeToneMap && PatchTable0Slot10Srv(device.Get(), state, state->tmTable[0], upscaledHdr))
                     {
+#ifdef RE_BRIDGE_UNIVERSAL
+                        bridge::mip_bias::Update(entry.snap.renderWidth, entry.snap.displayWidth);
+                        g_lastUpscaleFrame.store(g_taaFrame.load(std::memory_order_relaxed), std::memory_order_release);
+                        g_upscalerActive.store(true, std::memory_order_release);
+#endif
                         if (state->heapCount > 0)
                             o_SetDescriptorHeaps(list, state->heapCount, state->heaps.data());
                         if (state->graphicsRootSig != nullptr && o_SetGraphicsRootSignature != nullptr)
@@ -1415,8 +1424,16 @@ void STDMETHODCALLTYPE hkDrawInstanced(ID3D12GraphicsCommandList* list, UINT ver
                     g_inBridgeEval = false;
 
                     if (ok && !runNativeToneMap)
+                    {
+#ifdef RE_BRIDGE_UNIVERSAL
+                        bridge::mip_bias::Update(entry.snap.renderWidth, entry.snap.displayWidth);
+                        g_lastUpscaleFrame.store(g_taaFrame.load(std::memory_order_relaxed), std::memory_order_release);
+                        g_upscalerActive.store(true, std::memory_order_release);
+#endif
                         return;
+                    }
                     g_optiScalerFailed.store(true, std::memory_order_release);
+                    g_upscalerActive.store(false, std::memory_order_release);
                     bridge::mip_bias::Reset();
                 }
             }
@@ -1478,6 +1495,10 @@ HRESULT STDMETHODCALLTYPE hkCreatePipelineState(ID3D12Device2* dev, const D3D12_
                 if (pso)
                 {
                     g_upscalePsos.Add(pso.Get());
+#ifdef RE_BRIDGE_UNIVERSAL
+                    // A recognized game shader establishes game DX12 use. A helper device does not.
+                    g_gameDx12.store(true, std::memory_order_release);
+#endif
                     BRIDGE_LOG_INFO("Recognized DMC5 CopyImageWithDepth PSO (%p)", pso.Get());
                 }
             }
@@ -1644,6 +1665,13 @@ bool InstallEngineHooks()
     void* deserializeMsgTarget =
         ScanExecSectionUnique(kDeserializeMsgAob.data(), kDeserializeMsgAob.size(), "DeserializeMsg");
 
+#ifdef RE_BRIDGE_UNIVERSAL
+    if (!taaTarget || !jitterTarget || !setQualityTarget || !deserializeMsgTarget)
+    {
+        BRIDGE_LOG_ERROR("Required DMC5 engine hooks were not found; leaving native rendering enabled");
+        return false;
+    }
+#endif
     if (upscaleTarget == nullptr)
     {
         BRIDGE_LOG_ERROR("Failed to locate DMC5 UpscalePass hook");
@@ -1668,6 +1696,13 @@ bool InstallEngineHooks()
     if (d3d12Mod != nullptr)
         o_D3D12CreateDevice = reinterpret_cast<D3D12CreateDeviceFn>(GetProcAddress(d3d12Mod, "D3D12CreateDevice"));
 
+#ifdef RE_BRIDGE_UNIVERSAL
+    if (!o_D3D12CreateDevice)
+    {
+        BRIDGE_LOG_ERROR("DMC5 D3D12 observation is unavailable; leaving native rendering enabled");
+        return false;
+    }
+#endif
     DetourTransactionBegin();
     DetourUpdateThread(GetCurrentThread());
     DetourAttach(reinterpret_cast<PVOID*>(&g_origUpscalePass), Hook_UpscalePass);

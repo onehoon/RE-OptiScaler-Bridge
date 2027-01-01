@@ -17,6 +17,8 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <mutex>
 
 namespace bridge::re_dx12
 {
@@ -81,6 +83,29 @@ std::atomic<uint32_t> g_nextToken { 1 };
 std::atomic<bool> g_hooksActive { false };
 std::atomic<bool> g_optiScalerFailed { false };
 std::atomic<bool> g_upscalerActive { false };
+#ifdef RE_BRIDGE_UNIVERSAL
+struct NativeMode
+{
+    uintptr_t output = 0;
+    uint8_t useDlss = 0, beforePost = 0;
+};
+std::mutex g_modeMutex;
+NativeMode g_nativeMode {};
+#endif
+
+bool CanUseBridge()
+{
+#ifdef RE_BRIDGE_UNIVERSAL
+    if (!g_hooksActive.load(std::memory_order_acquire) || !bridge::fsr2::IsReady()) return false;
+#endif
+    return !g_optiScalerFailed.load(std::memory_order_acquire);
+}
+
+void ResetBridge()
+{
+    if (g_upscalerActive.exchange(false, std::memory_order_acq_rel))
+        bridge::mip_bias::Reset();
+}
 const GameProfile* g_activeProfile = nullptr;
 
 LARGE_INTEGER g_lastFrameQpc {};
@@ -231,7 +256,7 @@ void HandleEvaluateUpscaler(const DlssEvalParams* params)
     if (!bridge::fsr2::Dispatch(device.Get(), params->cmdList, snap))
     {
         g_optiScalerFailed.store(true, std::memory_order_release);
-        bridge::mip_bias::Reset();
+        ResetBridge();
     }
     // Our MV compute pass + OptiScaler/DLSS overwrite the D3D12 ComputeRootSignature and
     // PipelineState on params->cmdList, while opcode 0x1d only restores DescriptorHeaps.
@@ -252,9 +277,26 @@ uint8_t __fastcall Hook_BindComputePipeline(uintptr_t device, uintptr_t stateCac
     return g_originalBindComputePipeline(device, stateCache, cmdList, shaderObj);
 }
 
+#ifdef RE_BRIDGE_UNIVERSAL
+bool IsBridgeCommand(int cmd, void* data)
+{
+    if (cmd != 3 || data == nullptr) return false;
+    const auto* params = static_cast<const DlssEvalParams*>(data);
+    const uint32_t token = params->token;
+    return token != 0 && g_metaRing[token & (kRingSize - 1)].token == token;
+}
+
+VendorExtDispatchFn g_originalAmdVendor = nullptr;
+VendorExtDispatchFn g_originalIntelVendor = nullptr;
+#endif
+
 void __fastcall Hook_NvVendorExtDispatch(void* self, int cmd, void* data, int dataSize, void* outResult)
 {
+#ifdef RE_BRIDGE_UNIVERSAL
+    if (IsBridgeCommand(cmd, data))
+#else
     if (cmd == 3 && data != nullptr)
+#endif
     {
         HandleEvaluateUpscaler(reinterpret_cast<const DlssEvalParams*>(data));
         return;
@@ -263,11 +305,31 @@ void __fastcall Hook_NvVendorExtDispatch(void* self, int cmd, void* data, int da
         g_originalNvVendorDispatch(self, cmd, data, dataSize, outResult);
 }
 
+#ifdef RE_BRIDGE_UNIVERSAL
+void DispatchVendor(void* self, int cmd, void* data, int dataSize, void* out, VendorExtDispatchFn original)
+{
+    if (IsBridgeCommand(cmd, data))
+        HandleEvaluateUpscaler(reinterpret_cast<const DlssEvalParams*>(data));
+    else if (original)
+        original(self, cmd, data, dataSize, out);
+}
+
+void __fastcall Hook_AmdVendor(void* self, int cmd, void* data, int size, void* out)
+{
+    DispatchVendor(self, cmd, data, size, out, g_originalAmdVendor);
+}
+
+void __fastcall Hook_IntelVendor(void* self, int cmd, void* data, int size, void* out)
+{
+    DispatchVendor(self, cmd, data, size, out, g_originalIntelVendor);
+}
+#else
 void __fastcall Hook_GenericVendorExtDispatch(void* /*self*/, int cmd, void* data, int /*dataSize*/, void* /*out*/)
 {
     if (cmd == 3 && data != nullptr)
         HandleEvaluateUpscaler(reinterpret_cast<const DlssEvalParams*>(data));
 }
+#endif
 
 bool TryBuildDlssCommandSafe(uintptr_t param1, bool preTonemapHdr, uint32_t pingPongIdx, DlssEvalCmdInput& outCmd,
                              FrameMeta& outMeta)
@@ -443,31 +505,62 @@ bool QueueBridgeUpscale(uintptr_t param1, uintptr_t renderCtx, bool preTonemapHd
     return true;
 }
 
+void RestoreNativeMode(uintptr_t output)
+{
+#ifdef RE_BRIDGE_UNIVERSAL
+    NativeMode mode {};
+    {
+        std::lock_guard lock(g_modeMutex);
+        if (g_nativeMode.output == output && output != 0)
+        {
+            mode = g_nativeMode;
+            g_nativeMode = {};
+        }
+    }
+    if (mode.output) g_originalSetDlssMode(mode.output, mode.useDlss, mode.beforePost);
+#else
+    (void)output;
+#endif
+    ResetBridge();
+}
+
 void __fastcall Hook_SetDlssMode(uintptr_t renderOutput, uint8_t isUseDlss, uint8_t isBeforePost)
 {
-    if (!g_optiScalerFailed.load(std::memory_order_acquire) && renderOutput != 0 &&
+    if (CanUseBridge() && renderOutput != 0 &&
         *reinterpret_cast<const int32_t*>(renderOutput + 0x17f0) != 0)
     {
         // Enable Capcom's dormant pre-ToneMapping Linear HDR DLSS path:
         // allocates display-res HDR post buffers (param1+0x298), disables native TAA,
         // invokes ExecuteDlssPass before ToneMapping, and runs all Post-FX + HUD at display res.
+#ifdef RE_BRIDGE_UNIVERSAL
+        {
+            std::lock_guard lock(g_modeMutex);
+            g_nativeMode = { renderOutput, isUseDlss, isBeforePost };
+        }
+#endif
         g_originalSetDlssMode(renderOutput, 1, 1);
         return;
     }
-    if (isUseDlss == 0 && g_upscalerActive.exchange(false, std::memory_order_acq_rel))
-        bridge::mip_bias::Reset();
+#ifdef RE_BRIDGE_UNIVERSAL
+    {
+        std::lock_guard lock(g_modeMutex);
+        if (g_nativeMode.output == renderOutput) g_nativeMode = {};
+    }
+#endif
+    if (isUseDlss == 0 || !CanUseBridge()) ResetBridge();
     g_originalSetDlssMode(renderOutput, isUseDlss, isBeforePost);
 }
 
 void __fastcall Hook_ExecuteDlssPass(uintptr_t renderOutput, uintptr_t renderCtx)
 {
-    if (!g_optiScalerFailed.load(std::memory_order_acquire) && g_queueDlssCmd != nullptr && renderOutput != 0 &&
+    if (CanUseBridge() && g_queueDlssCmd != nullptr && renderOutput != 0 &&
         renderCtx != 0)
     {
         const bool beforePost = (*reinterpret_cast<const uint8_t*>(renderOutput + 0x469) != 0);
-        QueueBridgeUpscale(renderOutput, renderCtx, beforePost, beforePost ? 1u : 0u, 0u);
-        return;
+        if (QueueBridgeUpscale(renderOutput, renderCtx, beforePost, beforePost ? 1u : 0u, 0u))
+            return;
     }
+    RestoreNativeMode(renderOutput);
     g_originalExecuteDlssPass(renderOutput, renderCtx);
 }
 
@@ -477,7 +570,7 @@ uint8_t __fastcall Hook_UpscalePass(uintptr_t param1, uintptr_t renderCtx, uint8
     // branch copies the display-res post-processed buffer to param1+0x140 — but hardcodes
     // slot 0 (0x298) instead of (pingPongIdx & 1). Temporarily route slot 0 to the active
     // pingPongIdx slot so Motion Blur OFF / Load screens never show raw Linear HDR.
-    if (param1 != 0 && *reinterpret_cast<const uint8_t*>(param1 + 0x468) != 0 &&
+    if (CanUseBridge() && param1 != 0 && *reinterpret_cast<const uint8_t*>(param1 + 0x468) != 0 &&
         *reinterpret_cast<const uint8_t*>(param1 + 0x469) != 0)
     {
         auto* slot0 = reinterpret_cast<void**>(param1 + 0x298);
@@ -493,34 +586,48 @@ uint8_t __fastcall Hook_UpscalePass(uintptr_t param1, uintptr_t renderCtx, uint8
         return res;
     }
 
-    if (!g_optiScalerFailed.load(std::memory_order_acquire) && g_queueDlssCmd != nullptr && renderCtx != 0)
+    if (CanUseBridge() && g_queueDlssCmd != nullptr && renderCtx != 0)
     {
         if (QueueBridgeUpscale(param1, renderCtx, false, earlyFlag, pingPongIdx))
             return 1;
     }
-    if (g_upscalerActive.exchange(false, std::memory_order_acq_rel))
-        bridge::mip_bias::Reset();
+    RestoreNativeMode(param1);
     return g_originalUpscalePass(param1, renderCtx, earlyFlag, pingPongIdx);
 }
 
-void PatchVendorVtableSlot(uintptr_t imageBase, size_t imageSize, uintptr_t vtableRva, const char* vendorName)
+bool PatchVendorVtableSlot(uintptr_t imageBase, size_t imageSize, uintptr_t vtableRva, const char* vendorName)
 {
     if (vtableRva == 0 || vtableRva + 0xe8 > imageSize)
-        return;
+        return false;
 
     auto** vtable = reinterpret_cast<void**>(imageBase + vtableRva);
     const auto slot0 = reinterpret_cast<uintptr_t>(vtable[0]);
     const auto slot28 = reinterpret_cast<uintptr_t>(vtable[28]);
     if (slot0 < imageBase || slot0 >= imageBase + imageSize || slot28 < imageBase || slot28 >= imageBase + imageSize)
-        return;
+        return false;
 
     DWORD oldProt = 0;
     if (VirtualProtect(&vtable[28], sizeof(void*), PAGE_READWRITE, &oldProt))
     {
+#ifdef RE_BRIDGE_UNIVERSAL
+        if (std::strcmp(vendorName, "AMD") == 0)
+        {
+            g_originalAmdVendor = reinterpret_cast<VendorExtDispatchFn>(vtable[28]);
+            vtable[28] = reinterpret_cast<void*>(&Hook_AmdVendor);
+        }
+        else
+        {
+            g_originalIntelVendor = reinterpret_cast<VendorExtDispatchFn>(vtable[28]);
+            vtable[28] = reinterpret_cast<void*>(&Hook_IntelVendor);
+        }
+#else
         vtable[28] = reinterpret_cast<void*>(&Hook_GenericVendorExtDispatch);
+#endif
         VirtualProtect(&vtable[28], sizeof(void*), oldProt, &oldProt);
         BRIDGE_LOG_INFO("Patched %s VendorExtension vtable[28] at %p", vendorName, &vtable[28]);
+        return true;
     }
+    return false;
 }
 } // namespace
 
@@ -644,6 +751,14 @@ bool InstallEngineHooks(const GameProfile& profile)
     void* bindComputeTarget =
         ScanExecSectionUnique(kBindComputeAob.data(), kBindComputeAob.size(), "BindComputePipeline");
 
+#ifdef RE_BRIDGE_UNIVERSAL
+    if (!nvVendorTarget || !taaPassTarget || !jitterScaleTarget || !setDlssModeTarget ||
+        !execDlssPassTarget || !bindComputeTarget)
+    {
+        BRIDGE_LOG_ERROR("Required %s bridge hooks were not found; leaving native rendering enabled", GameTag());
+        return false;
+    }
+#endif
     if (upscaleTarget == nullptr || queueDlssTarget == nullptr)
     {
         BRIDGE_LOG_ERROR("Failed to locate %s hooks (upscale=%p, queueDlss=%p)", GameTag(), upscaleTarget,
@@ -698,8 +813,18 @@ bool InstallEngineHooks(const GameProfile& profile)
     const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(imageBase);
     const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(imageBase + dos->e_lfanew);
     const size_t imageSize = nt->OptionalHeader.SizeOfImage;
+#ifdef RE_BRIDGE_UNIVERSAL
+    const bool amdReady = PatchVendorVtableSlot(imageBase, imageSize, profile.amdVtableRva, "AMD");
+    const bool intelReady = PatchVendorVtableSlot(imageBase, imageSize, profile.intelVtableRva, "Intel");
+    if (!amdReady || !intelReady)
+    {
+        BRIDGE_LOG_ERROR("Required %s vendor hooks could not be installed; leaving native rendering enabled", GameTag());
+        return false;
+    }
+#else
     PatchVendorVtableSlot(imageBase, imageSize, profile.amdVtableRva, "AMD");
     PatchVendorVtableSlot(imageBase, imageSize, profile.intelVtableRva, "Intel");
+#endif
 
     bridge::mip_bias::InstallD3D12DeviceHook();
 
