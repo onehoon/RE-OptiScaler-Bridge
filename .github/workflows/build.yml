@@ -2,7 +2,7 @@ name: Build Release x64
 
 on:
   push:
-    branches: [ main, feat/dmc5 ]
+    branches: [ main, 'feat/**' ]
     tags: [ "v*" ]
   pull_request:
     branches: [ main ]
