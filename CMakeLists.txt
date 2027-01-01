@@ -219,3 +219,11 @@ set_target_properties(REUpscalerBridge PROPERTIES SUFFIX ".asi")
 add_executable(router_tests tests/router_tests.cpp)
 target_include_directories(router_tests PRIVATE src/universal)
 add_test(NAME router_tests COMMAND router_tests)
+
+add_executable(re8_binding_gpu_tests
+    tests/re8_binding_gpu_tests.cpp src/bridge/mv_convert.cpp src/bridge/log.cpp)
+target_include_directories(re8_binding_gpu_tests PRIVATE src/bridge)
+target_link_libraries(re8_binding_gpu_tests PRIVATE d3d12 dxgi d3dcompiler)
+target_compile_options(re8_binding_gpu_tests PRIVATE /W4)
+add_test(NAME re8_binding_gpu_tests COMMAND re8_binding_gpu_tests)
+set_tests_properties(re8_binding_gpu_tests PROPERTIES SKIP_RETURN_CODE 77)

@@ -27,6 +27,9 @@ using PFN_ffxFsr2ContextDestroy = ffx_abi::FfxErrorCode (*)(ffx_abi::FfxFsr2Cont
 
 std::mutex g_clientMutex;
 std::atomic<bool> g_ready { false };
+#ifdef RE_BRIDGE_UNIVERSAL
+bool g_permanentConflict = false;
+#endif
 HMODULE g_shimModule = nullptr;
 bool g_shimLoadAttempted = false;
 PFN_ffxFsr2ContextCreate g_pfnCreate = nullptr;
@@ -101,6 +104,7 @@ bool EnsureShimLoadedLocked()
     if (g_pfnCreate != nullptr && g_pfnDispatch != nullptr && g_pfnDestroy != nullptr)
         return true;
 #ifdef RE_BRIDGE_UNIVERSAL
+    if (g_permanentConflict) return false;
     static ULONGLONG nextAttempt = 0;
     const auto now = GetTickCount64();
     if (now < nextAttempt) return false;
@@ -108,12 +112,14 @@ bool EnsureShimLoadedLocked()
     const std::wstring shimPath = GetShimPath();
     if (shimPath.empty() || GetFileAttributesW(shimPath.c_str()) == INVALID_FILE_ATTRIBUTES)
     {
+        g_permanentConflict = true;
         BRIDGE_LOG_WARN("Sibling FSR2 shim not found: %ls", shimPath.c_str());
         return false;
     }
     const auto existing = GetModuleHandleW(L"ffx_fsr2_api_x64.dll");
     if (existing && !SameFile(shimPath, ModulePath(existing)))
     {
+        g_permanentConflict = true;
         BRIDGE_LOG_WARN("A different FSR2 shim is already loaded: %ls", ModulePath(existing).c_str());
         return false;
     }
@@ -127,6 +133,7 @@ bool EnsureShimLoadedLocked()
     }
     using IsHooked = bool (*)();
     const auto hooked = reinterpret_cast<IsHooked>(GetProcAddress(g_shimModule, "REUpscalerBridgeIsHooked"));
+    if (!hooked) g_permanentConflict = true;
     if (!hooked || !hooked())
     {
         static bool loggedUnhooked = false;
@@ -167,6 +174,9 @@ bool EnsureShimLoadedLocked()
 
     if (g_pfnCreate == nullptr || g_pfnDispatch == nullptr || g_pfnDestroy == nullptr)
     {
+#ifdef RE_BRIDGE_UNIVERSAL
+        g_permanentConflict = true;
+#endif
         BRIDGE_LOG_ERROR("ffx_fsr2_api_x64.dll is missing required FSR 2 exports");
         g_pfnCreate = nullptr;
         g_pfnDispatch = nullptr;
@@ -305,10 +315,14 @@ ContextState* EnsureContextLocked(ID3D12Device* device, const bridge::re4::Nativ
 }
 } // namespace
 
-bool Prepare()
+PrepareResult Prepare()
 {
     std::lock_guard lock(g_clientMutex);
-    return EnsureShimLoadedLocked();
+    if (EnsureShimLoadedLocked()) return PrepareResult::Ready;
+#ifdef RE_BRIDGE_UNIVERSAL
+    if (g_permanentConflict) return PrepareResult::Conflict;
+#endif
+    return PrepareResult::Retry;
 }
 
 bool IsReady()

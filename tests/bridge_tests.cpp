@@ -1,5 +1,6 @@
 #include "ffx_fsr2_abi.h"
 #include "bridge_fallback.h"
+#include "re8_compute_bindings.h"
 #include "mip_bias.h"
 #include "reframework_abi.h"
 
@@ -9,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <set>
+#include <vector>
 
 #define CHECK(cond, msg)                                                                                               \
     do                                                                                                                 \
@@ -22,6 +24,74 @@
 
 namespace
 {
+struct FakeRcasList
+{
+    std::vector<int> events;
+    bool table = false, constants = false, cbv = false, srv = false, uav = false;
+    void SetDescriptorHeaps(UINT count, ID3D12DescriptorHeap* const*) { CHECK(count == 1, "Missing heap"); events.push_back(1); }
+    void SetComputeRootSignature(ID3D12RootSignature*) { events.push_back(2); }
+    void SetPipelineState(ID3D12PipelineState*) { events.push_back(3); }
+    void SetComputeRootDescriptorTable(UINT i, D3D12_GPU_DESCRIPTOR_HANDLE h)
+    { CHECK(i == 0 && h.ptr == 123, "Wrong table"); table = true; events.push_back(4); }
+    void SetComputeRoot32BitConstants(UINT i, UINT count, const void* data, UINT offset)
+    {
+        const auto* values = static_cast<const UINT*>(data);
+        CHECK(i == 1 && count == 3 && offset == 0 && values[0] == 7 && values[1] == 8 && values[2] == 9,
+              "Wrong constants");
+        constants = true; events.push_back(5);
+    }
+    void SetComputeRootConstantBufferView(UINT i, UINT64 v) { CHECK(i == 2 && v == 20, "Wrong CBV"); cbv = true; events.push_back(6); }
+    void SetComputeRootShaderResourceView(UINT i, UINT64 v) { CHECK(i == 3 && v == 30, "Wrong SRV"); srv = true; events.push_back(7); }
+    void SetComputeRootUnorderedAccessView(UINT i, UINT64 v) { CHECK(i == 4 && v == 40, "Wrong UAV"); uav = true; events.push_back(8); }
+    void NativeDispatch()
+    {
+        CHECK(table && constants && cbv && srv && uav, "Native RCAS requires restored arguments");
+        events.push_back(9);
+    }
+};
+
+void TestRcasBindingRestore()
+{
+    using namespace bridge::re8;
+    RootLayout layout {};
+    layout.count = 5;
+    layout.parameters[0].type = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    layout.parameters[1] = { D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, 3 };
+    layout.parameters[2].type = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    layout.parameters[3].type = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    layout.parameters[4].type = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    ComputeBindings bindings;
+    CHECK(!bindings.Complete(true), "Unknown signature must use native RCAS");
+    bindings.SetLayout(&layout);
+    bindings.SetTable(0, { 123 });
+    const UINT values[] = { 7, 8, 9 };
+    bindings.SetConstants(1, 1, values, 0);
+    bindings.SetConstants(1, 2, values + 1, 1);
+    bindings.SetDescriptor(2, D3D12_ROOT_PARAMETER_TYPE_CBV, 20);
+    bindings.SetDescriptor(3, D3D12_ROOT_PARAMETER_TYPE_SRV, 30);
+    CHECK(!bindings.Complete(true), "Missing UAV must prevent conversion");
+    bindings.SetDescriptor(4, D3D12_ROOT_PARAMETER_TYPE_UAV, 40);
+    CHECK(!bindings.Complete(false) && bindings.Complete(true), "Descriptor tables require heaps");
+    const auto saved = bindings;
+    bindings.HeapsChanged();
+    CHECK(!bindings.Complete(true), "Changing heaps invalidates descriptor tables");
+
+    FakeRcasList list;
+    ID3D12DescriptorHeap* heap = reinterpret_cast<ID3D12DescriptorHeap*>(1);
+    const bool replacementSucceeded = EvaluateWithRestoredBindings(
+        &list, 1, &heap, reinterpret_cast<ID3D12RootSignature*>(2),
+        reinterpret_cast<ID3D12PipelineState*>(3), saved, [&] {
+            const bool conversionSucceeded = true;
+            CHECK(conversionSucceeded, "MV conversion must succeed for this regression");
+            list.events.push_back(0); // Conversion changed command-list bindings.
+            list.events.push_back(10); // Replacement dispatch is forced to fail.
+            return false;
+        });
+    bridge::RunNativeUnlessReplaced(replacementSucceeded, [&] { list.NativeDispatch(); });
+    CHECK(list.events == std::vector<int>({ 0, 10, 1, 2, 3, 4, 5, 6, 7, 8, 9 }),
+          "Restore heaps, signature, PSO and arguments before one native dispatch");
+    std::printf("[PASS] RCAS binding replay after simulated MV conversion and failed replacement\n");
+}
 void TestFfxAbiLayout()
 {
     using namespace ffx_abi;
@@ -198,6 +268,7 @@ int main(int argc, char** argv)
     TestFfxAbiLayout();
     TestMipBiasMathAndFilter();
     TestFallbackDecisions();
+    TestRcasBindingRestore();
     if (argc > 1)
         TestShimDllExports(argv[1]);
     std::printf("ALL BRIDGE TESTS PASSED!\n");

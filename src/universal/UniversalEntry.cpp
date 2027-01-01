@@ -65,19 +65,25 @@ DWORD WINAPI Initialize(LPVOID)
     bridge::log::Init(prefix);
     BRIDGE_LOG_INFO("Selected universal bridge route: %ls", prefix);
     if (HasConflict({path, len})) return 0;
+    bool installed = false;
     switch (game)
     {
-    case Game::Re2: bridge::re_dx12::InstallEngineHooks(bridge::re_dx12::GetRe2Profile()); break;
-    case Game::Re3: bridge::re_dx12::InstallEngineHooks(bridge::re_dx12::GetRe3Profile()); break;
-    case Game::Re7: bridge::re_dx12::InstallEngineHooks(bridge::re_dx12::GetRe7Profile()); break;
+    case Game::Re2: installed = bridge::re_dx12::InstallEngineHooks(bridge::re_dx12::GetRe2Profile()); break;
+    case Game::Re3: installed = bridge::re_dx12::InstallEngineHooks(bridge::re_dx12::GetRe3Profile()); break;
+    case Game::Re7: installed = bridge::re_dx12::InstallEngineHooks(bridge::re_dx12::GetRe7Profile()); break;
     case Game::Re4:
         BRIDGE_LOG_INFO("Arming RE4 device observation before engine scan");
         bridge::d3d12::InstallD3D12CreateDeviceHook();
-        bridge::re4::InstallEngineHook();
+        installed = bridge::re4::InstallEngineHook();
         break;
-    case Game::Re8: bridge::re8::InstallEngineHooks(); break;
-    case Game::Dmc5: bridge::dmc5::InstallEngineHooks(); break;
+    case Game::Re8: installed = bridge::re8::InstallEngineHooks(); break;
+    case Game::Dmc5: installed = bridge::dmc5::InstallEngineHooks(); break;
     default: break;
+    }
+    if (!installed)
+    {
+        BRIDGE_LOG_WARN("Engine hook installation failed; skipping shim preparation");
+        return 0;
     }
     // Initialize runs on a new thread after the loader lock is released. Install
     // engine hooks first, then wait for OptiScaler to hook the sibling shim.
@@ -92,7 +98,12 @@ DWORD WINAPI Initialize(LPVOID)
             BRIDGE_LOG_WARN("Sibling FSR2 shim is missing; native rendering remains enabled");
             return 0;
         }
-        while (!bridge::fsr2::Prepare()) Sleep(5000);
+        for (;;)
+        {
+            const auto result = bridge::fsr2::Prepare();
+            if (result != bridge::fsr2::PrepareResult::Retry) break;
+            Sleep(5000);
+        }
     }
     return 0;
 }
