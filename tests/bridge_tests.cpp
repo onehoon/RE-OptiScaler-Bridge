@@ -59,6 +59,8 @@ void TestShimDllExports(const char* shimPath)
         uniqueAddrs.insert(p);
     }
     CHECK(uniqueAddrs.size() == 5, "Exports were folded by ICF — Detours would fail!");
+    auto isHooked = reinterpret_cast<bool (*)()>(GetProcAddress(mod, "REUpscalerBridgeIsHooked"));
+    CHECK(isHooked != nullptr && !isHooked(), "Unhooked shim must report native fallback");
 
     using PFN_Create = ffx_abi::FfxErrorCode (*)(ffx_abi::FfxFsr2Context*, const ffx_abi::FfxFsr2ContextDescription*);
     using PFN_Dispatch = ffx_abi::FfxErrorCode (*)(ffx_abi::FfxFsr2Context*,

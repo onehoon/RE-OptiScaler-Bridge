@@ -1,6 +1,7 @@
 #include "ffx_fsr2_abi.h"
 
 #include <windows.h>
+#include <cstring>
 
 // Tiny FSR 2.1.2 C ABI shim DLL.
 // Standard unmodified OptiScaler detects `ffx_fsr2_api_x64.dll` via LoadLibrary
@@ -21,6 +22,7 @@ volatile long g_dispatchCalls = 0;
 volatile long g_destroyCalls = 0;
 volatile long g_ratioCalls = 0;
 volatile long g_resCalls = 0;
+unsigned char g_originalDispatch[8] {};
 } // namespace
 
 extern "C"
@@ -49,6 +51,13 @@ ffxFsr2ContextDispatch(ffx_abi::FfxFsr2Context* context, const ffx_abi::FfxFsr2D
     // Sentinel: if we reach here, OptiScaler did NOT replace this dispatch
     // (either OptiScaler is not installed or UseFsr2Inputs is disabled).
     return ffx_abi::FFX_ERROR_BACKEND_API_ERROR;
+}
+
+// OptiScaler detours the dispatch export after LoadLibrary returns.
+__declspec(dllexport) bool REUpscalerBridgeIsHooked()
+{
+    return std::memcmp(g_originalDispatch, reinterpret_cast<const void*>(&ffxFsr2ContextDispatch),
+                       sizeof(g_originalDispatch)) != 0;
 }
 
 __declspec(dllexport) __declspec(noinline) ffx_abi::FfxErrorCode
@@ -97,7 +106,10 @@ ffxFsr2GetRenderResolutionFromQualityMode(uint32_t* renderWidth, uint32_t* rende
 }
 } // extern "C"
 
-BOOL WINAPI DllMain(HINSTANCE, DWORD, LPVOID)
+BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID)
 {
+    if (reason == DLL_PROCESS_ATTACH)
+        std::memcpy(g_originalDispatch, reinterpret_cast<const void*>(&ffxFsr2ContextDispatch),
+                    sizeof(g_originalDispatch));
     return TRUE;
 }

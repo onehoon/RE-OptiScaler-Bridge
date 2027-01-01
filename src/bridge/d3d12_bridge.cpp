@@ -6,6 +6,9 @@
 
 #include <detours.h>
 #include <wrl/client.h>
+#ifdef RE_BRIDGE_UNIVERSAL
+#include <intrin.h>
+#endif
 
 #include <array>
 #include <atomic>
@@ -243,7 +246,10 @@ void TagPipeline(const D3D12_SHADER_BYTECODE& shader, ID3D12RootSignature* sig, 
         {
             TrackRootSignature(sig);
             g_pipelineTagGen.fetch_add(1, std::memory_order_release);
-            BRIDGE_LOG_INFO("Recognized RE4 FSR2 compute pipeline: %s", known.name);
+            static std::atomic<unsigned> logged { 0 };
+            const unsigned bit = 1u << static_cast<unsigned>(known.pass);
+            if (!(logged.fetch_or(bit) & bit))
+                BRIDGE_LOG_INFO("Recognized RE4 FSR2 compute pipeline: %s", known.name);
         }
         return;
     }
@@ -964,9 +970,21 @@ void STDMETHODCALLTYPE hkDispatch(ID3D12GraphicsCommandList* list, UINT x, UINT 
 
 HRESULT WINAPI hkD3D12CreateDevice(IUnknown* adapter, D3D_FEATURE_LEVEL minLevel, REFIID riid, void** outDevice)
 {
+#ifdef RE_BRIDGE_UNIVERSAL
+    // Helper devices must not claim the one-time vtable hook before the game.
+    HMODULE caller = nullptr;
+    const bool gameCall = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCWSTR>(_ReturnAddress()), &caller) &&
+        caller == GetModuleHandleW(nullptr);
+#endif
     const HRESULT hr = o_D3D12CreateDevice(adapter, minLevel, riid, outDevice);
     if (SUCCEEDED(hr) && outDevice != nullptr && *outDevice != nullptr)
     {
+#ifdef RE_BRIDGE_UNIVERSAL
+        if (!gameCall) return hr;
+#endif
+        static std::atomic_flag logged {};
+        if (!logged.test_and_set()) BRIDGE_LOG_INFO("Observed successful D3D12CreateDevice");
         ComPtr<ID3D12Device> device;
         if (riid == __uuidof(ID3D12Device))
             device = static_cast<ID3D12Device*>(*outDevice);

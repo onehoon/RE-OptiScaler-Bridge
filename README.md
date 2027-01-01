@@ -1,5 +1,46 @@
 # RE Engine FSR 2 -> OptiScaler Bridge (RE2, RE3, RE4, RE7, Village & DMC5)
 
+## Universal ASI installation
+
+Download `REUpscalerBridge.zip` and extract it into the game directory containing
+the executable. The archive contains only
+`OptiScaler/plugins/REUpscalerBridge.asi` and
+`OptiScaler/plugins/ffx_fsr2_api_x64.dll`.
+
+Install stock OptiScaler V10 using its normal early ASI loading. Do not rename
+the ASI with a `-LoadLate` suffix. Enable the FSR2 input in OptiScaler and set
+`OverlayMenu=true`. If using frame generation, retain the existing
+`FGInput=Upscaler` setting. Select the desired upscaler in OptiScaler.
+REFramework can remain installed for other mods.
+
+| Game | In-game trigger |
+| --- | --- |
+| RE2, RE3, RE7, RE8 | FSR 1.0 on, DX12 |
+| RE4 | FSR 2 on, DX12 |
+| DMC5 | DX12 and Image Quality below 100% |
+
+For an upgrade, close the game and identify the old bridge by its
+`re[game]_fsr2_bridge.dll` or `dmc5_fsr2_bridge.dll` in the game root or
+`reframework/plugins`, and the old root `ffx_fsr2_api_x64.dll`. Remove only
+files confirmed to belong to the old bridge. A standalone `version.dll` may
+belong to another mod, so verify its origin before removing it. Keep
+`dinput8.dll`, unrelated `version.dll` files and other mods. Also check for
+RE4DLSS before installing. The universal bridge skips confirmed conflicts.
+
+For diagnostics, create `<game>_fsr2_bridge_log_enable.txt` beside the
+executable, using `re2`, `re3`, `re4`, `re7`, `re8` or `dmc5` as
+`<game>`. Alternatively set `<GAME>_FSR2_BRIDGE_LOG=1`. Logs are written
+beside the executable. In RE4, look for device observation, all four compute
+pipeline recognitions, the sibling shim path and a successful dispatch.
+
+To remove the universal bridge, close the game and delete the two files listed
+above. Keep OptiScaler and REFramework if you still use them. The legacy
+installation instructions below apply to the original per-game builds.
+
+The MIT notices for this project and Microsoft Detours are embedded in the
+universal binaries. See [LICENSE](LICENSE) and the
+[Detours license](https://github.com/microsoft/Detours/blob/main/LICENSE.md).
+
 Bring **native DLSS, XeSS, FSR 3/4, and Frame Generation** to **Resident Evil 2 Remake**, **Resident Evil 3 Remake**, **Resident Evil 4 Remake**, **Resident Evil 7 Biohazard (DX12)**, **Resident Evil Village (RE8)**, and **Devil May Cry 5 (DX12)** using **official, unmodified [OptiScaler](https://github.com/optiscaler/OptiScaler)** — with a **razor-sharp HUD**, **Linear HDR pre-tonemapping upscaling**, and **virtually zero CPU overhead**.
 
 ## Highlights

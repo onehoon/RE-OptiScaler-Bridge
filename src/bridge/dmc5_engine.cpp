@@ -395,11 +395,19 @@ float g_customImageQualityScale = 0.0f;
 
 float LoadCustomImageQualityScale()
 {
+#ifdef RE_BRIDGE_UNIVERSAL
+    // Preserve the standalone configuration location beside the game executable.
+    HMODULE selfMod = nullptr;
+#else
     wchar_t path[MAX_PATH] {};
     HMODULE selfMod = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                             reinterpret_cast<LPCWSTR>(&LoadCustomImageQualityScale), &selfMod))
         return 0.0f;
+#endif
+#ifdef RE_BRIDGE_UNIVERSAL
+    wchar_t path[MAX_PATH] {};
+#endif
     const DWORD len = GetModuleFileNameW(selfMod, path, MAX_PATH);
     if (len == 0 || len >= MAX_PATH)
         return 0.0f;
