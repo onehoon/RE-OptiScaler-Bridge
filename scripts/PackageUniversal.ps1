@@ -30,15 +30,17 @@ $zipPath = [IO.Path]::GetFullPath((Join-Path $OutputDirectory "REUpscalerBridge.
 if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath }
 $zip = [IO.Compression.ZipFile]::Open($zipPath, [IO.Compression.ZipArchiveMode]::Create)
 try {
-    [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $asi, "OptiScaler/plugins/REUpscalerBridge.asi") | Out-Null
-    [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $shim, "OptiScaler/plugins/ffx_fsr2_api_x64.dll") | Out-Null
+    [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $asi, "REUpscalerBridge.asi") | Out-Null
+    [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $shim, "ffx_fsr2_api_x64.dll") | Out-Null
 } finally { $zip.Dispose() }
 $zip = [IO.Compression.ZipFile]::OpenRead($zipPath)
 try {
-    $expected = @("OptiScaler/plugins/REUpscalerBridge.asi", "OptiScaler/plugins/ffx_fsr2_api_x64.dll")
+    $expected = @("REUpscalerBridge.asi", "ffx_fsr2_api_x64.dll")
     if ($zip.Entries.Count -ne 2) { throw "Unexpected ZIP inventory" }
     foreach ($name in $expected) {
-        $entry = $zip.GetEntry($name)
+        $entry = @($zip.Entries | Where-Object { $_.FullName -ceq $name })
+        if ($entry.Count -ne 1) { throw "Missing or duplicate ZIP entry: $name" }
+        $entry = $entry[0]
         if (!$entry -or $entry.Length -le 0) { throw "Missing or empty ZIP entry: $name" }
     }
 } finally { $zip.Dispose() }
