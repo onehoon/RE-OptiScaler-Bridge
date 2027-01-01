@@ -2,10 +2,11 @@
 
 ## Universal ASI installation
 
-Download `REUpscalerBridge.zip` and extract it into the game directory containing
-the executable. The archive contains only
-`OptiScaler/plugins/REUpscalerBridge.asi` and
-`OptiScaler/plugins/ffx_fsr2_api_x64.dll`.
+OptiClick can install the universal bridge automatically through its plugin
+installer. For manual installation, extract the two files from
+`REUpscalerBridge.zip` directly into `<game>/OptiScaler/plugins/`.
+
+The ZIP contains `REUpscalerBridge.asi` and `ffx_fsr2_api_x64.dll` at its root.
 
 Install stock OptiScaler V10 using its normal early ASI loading. Do not rename
 the ASI with a `-LoadLate` suffix. Enable the FSR2 input in OptiScaler and set
@@ -71,6 +72,18 @@ Bring **native DLSS, XeSS, FSR 3/4, and Frame Generation** to **Resident Evil 2 
   *(For DLSS Frame Generation on OptiScaler v10 Nightly, also run `OptiScaler/Streamlined_fetcher_windows.bat` and place `nvngx_dlssg.dll` next to the game executable.)*
 
 ---
+
+## Maintainer releases
+
+In GitHub Actions, open **Build Release x64** → **Run workflow**, select
+**main**, enter a new tag such as `v1.0.0`, and select **Run workflow**.
+The workflow builds and tests the selected commit and publishes the validated
+universal ZIP after success. Pushes and pull requests only build and test.
+
+## Upstream-only legacy installation instructions
+
+The per-game packages described below refer to upstream releases. This
+repository publishes the universal ZIP described above.
 
 ## Installation — Resident Evil 4 Remake
 

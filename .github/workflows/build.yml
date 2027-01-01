@@ -3,10 +3,14 @@ name: Build Release x64
 on:
   push:
     branches: [ main, 'feat/**' ]
-    tags: [ "v*" ]
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'New release tag, for example v1.0.0'
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -18,13 +22,22 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Validate manual release request
+        if: github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_REF: ${{ github.ref }}
+          GH_TOKEN: ${{ github.token }}
+        run: ./scripts/ValidateReleaseTag.ps1
+
       - name: Configure CMake
         run: cmake -S . -B build -A x64
 
       - name: Build Release
-        run: cmake --build build --config Release
+        run: cmake --build build --config Release --target REUpscalerBridge ffx_fsr2_api_x64 bridge_tests router_tests re8_binding_gpu_tests
 
-      - name: Run Unit Tests
+      - name: Run tests
         run: ctest --test-dir build -C Release --output-on-failure
 
       - name: Package and validate universal ASI
@@ -38,113 +51,24 @@ jobs:
           archive: false
           if-no-files-found: error
 
-      - name: Package Artifacts
+      - name: Publish release
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_REF: ${{ github.ref }}
+          TESTED_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          New-Item -ItemType Directory -Path "dist/re4-standalone" -Force | Out-Null
-          New-Item -ItemType Directory -Path "dist/re4-reframework/reframework/plugins" -Force | Out-Null
-          New-Item -ItemType Directory -Path "dist/re2-standalone" -Force | Out-Null
-          New-Item -ItemType Directory -Path "dist/re2-reframework/reframework/plugins" -Force | Out-Null
-          New-Item -ItemType Directory -Path "dist/re3-standalone" -Force | Out-Null
-          New-Item -ItemType Directory -Path "dist/re3-reframework/reframework/plugins" -Force | Out-Null
-          New-Item -ItemType Directory -Path "dist/re7-standalone" -Force | Out-Null
-          New-Item -ItemType Directory -Path "dist/re7-reframework/reframework/plugins" -Force | Out-Null
-          New-Item -ItemType Directory -Path "dist/re8-standalone" -Force | Out-Null
-          New-Item -ItemType Directory -Path "dist/re8-reframework/reframework/plugins" -Force | Out-Null
-          New-Item -ItemType Directory -Path "dist/dmc5-standalone" -Force | Out-Null
-          New-Item -ItemType Directory -Path "dist/dmc5-reframework/reframework/plugins" -Force | Out-Null
-
-          Copy-Item "build/Release/ffx_fsr2_api_x64.dll" "dist/re4-standalone/"
-          Copy-Item "build/Release/re4_fsr2_bridge.dll" "dist/re4-standalone/"
-          Copy-Item "build/Release/version.dll" "dist/re4-standalone/"
-
-          Copy-Item "build/Release/ffx_fsr2_api_x64.dll" "dist/re4-reframework/"
-          Copy-Item "build/Release/re4_fsr2_bridge.dll" "dist/re4-reframework/reframework/plugins/"
-
-          Copy-Item "build/Release/ffx_fsr2_api_x64.dll" "dist/re2-standalone/"
-          Copy-Item "build/Release/re2_fsr2_bridge.dll" "dist/re2-standalone/"
-          Copy-Item "build/Release/version.dll" "dist/re2-standalone/"
-
-          Copy-Item "build/Release/ffx_fsr2_api_x64.dll" "dist/re2-reframework/"
-          Copy-Item "build/Release/re2_fsr2_bridge.dll" "dist/re2-reframework/reframework/plugins/"
-
-          Copy-Item "build/Release/ffx_fsr2_api_x64.dll" "dist/re3-standalone/"
-          Copy-Item "build/Release/re3_fsr2_bridge.dll" "dist/re3-standalone/"
-          Copy-Item "build/Release/version.dll" "dist/re3-standalone/"
-
-          Copy-Item "build/Release/ffx_fsr2_api_x64.dll" "dist/re3-reframework/"
-          Copy-Item "build/Release/re3_fsr2_bridge.dll" "dist/re3-reframework/reframework/plugins/"
-
-          Copy-Item "build/Release/ffx_fsr2_api_x64.dll" "dist/re7-standalone/"
-          Copy-Item "build/Release/re7_fsr2_bridge.dll" "dist/re7-standalone/"
-          Copy-Item "build/Release/version.dll" "dist/re7-standalone/"
-
-          Copy-Item "build/Release/ffx_fsr2_api_x64.dll" "dist/re7-reframework/"
-          Copy-Item "build/Release/re7_fsr2_bridge.dll" "dist/re7-reframework/reframework/plugins/"
-
-          Copy-Item "build/Release/ffx_fsr2_api_x64.dll" "dist/re8-standalone/"
-          Copy-Item "build/Release/re8_fsr2_bridge.dll" "dist/re8-standalone/"
-          Copy-Item "build/Release/version.dll" "dist/re8-standalone/"
-
-          Copy-Item "build/Release/ffx_fsr2_api_x64.dll" "dist/re8-reframework/"
-          Copy-Item "build/Release/re8_fsr2_bridge.dll" "dist/re8-reframework/reframework/plugins/"
-
-          Copy-Item "build/Release/ffx_fsr2_api_x64.dll" "dist/dmc5-standalone/"
-          Copy-Item "build/Release/dmc5_fsr2_bridge.dll" "dist/dmc5-standalone/"
-          Copy-Item "build/Release/version.dll" "dist/dmc5-standalone/"
-
-          Copy-Item "build/Release/ffx_fsr2_api_x64.dll" "dist/dmc5-reframework/"
-          Copy-Item "build/Release/dmc5_fsr2_bridge.dll" "dist/dmc5-reframework/reframework/plugins/"
-
-          Compress-Archive -Path "dist/re4-standalone/*" -DestinationPath "dist/RE4-FSR2-OptiScaler-Bridge-Standalone.zip" -Force
-          Compress-Archive -Path "dist/re4-reframework/*" -DestinationPath "dist/RE4-FSR2-OptiScaler-Bridge-REFramework.zip" -Force
-          Compress-Archive -Path "dist/re2-standalone/*" -DestinationPath "dist/RE2-FSR2-OptiScaler-Bridge-Standalone.zip" -Force
-          Compress-Archive -Path "dist/re2-reframework/*" -DestinationPath "dist/RE2-FSR2-OptiScaler-Bridge-REFramework.zip" -Force
-          Compress-Archive -Path "dist/re3-standalone/*" -DestinationPath "dist/RE3-FSR2-OptiScaler-Bridge-Standalone.zip" -Force
-          Compress-Archive -Path "dist/re3-reframework/*" -DestinationPath "dist/RE3-FSR2-OptiScaler-Bridge-REFramework.zip" -Force
-          Compress-Archive -Path "dist/re7-standalone/*" -DestinationPath "dist/RE7-FSR2-OptiScaler-Bridge-Standalone.zip" -Force
-          Compress-Archive -Path "dist/re7-reframework/*" -DestinationPath "dist/RE7-FSR2-OptiScaler-Bridge-REFramework.zip" -Force
-          Compress-Archive -Path "dist/re8-standalone/*" -DestinationPath "dist/RE8-FSR2-OptiScaler-Bridge-Standalone.zip" -Force
-          Compress-Archive -Path "dist/re8-reframework/*" -DestinationPath "dist/RE8-FSR2-OptiScaler-Bridge-REFramework.zip" -Force
-          Compress-Archive -Path "dist/dmc5-standalone/*" -DestinationPath "dist/DMC5-FSR2-OptiScaler-Bridge-Standalone.zip" -Force
-          Compress-Archive -Path "dist/dmc5-reframework/*" -DestinationPath "dist/DMC5-FSR2-OptiScaler-Bridge-REFramework.zip" -Force
-
-      - name: Upload Build Artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: RE-FSR2-OptiScaler-Bridge-x64
-          path: |
-            dist/RE4-FSR2-OptiScaler-Bridge-Standalone.zip
-            dist/RE4-FSR2-OptiScaler-Bridge-REFramework.zip
-            dist/RE2-FSR2-OptiScaler-Bridge-Standalone.zip
-            dist/RE2-FSR2-OptiScaler-Bridge-REFramework.zip
-            dist/RE3-FSR2-OptiScaler-Bridge-Standalone.zip
-            dist/RE3-FSR2-OptiScaler-Bridge-REFramework.zip
-            dist/RE7-FSR2-OptiScaler-Bridge-Standalone.zip
-            dist/RE7-FSR2-OptiScaler-Bridge-REFramework.zip
-            dist/RE8-FSR2-OptiScaler-Bridge-Standalone.zip
-            dist/RE8-FSR2-OptiScaler-Bridge-REFramework.zip
-            dist/DMC5-FSR2-OptiScaler-Bridge-Standalone.zip
-            dist/DMC5-FSR2-OptiScaler-Bridge-REFramework.zip
-
-      - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
-          body_path: build/universal-license-notices.txt
-          append_body: true
-          files: |
-            dist/REUpscalerBridge.zip
-            dist/RE4-FSR2-OptiScaler-Bridge-Standalone.zip
-            dist/RE4-FSR2-OptiScaler-Bridge-REFramework.zip
-            dist/RE2-FSR2-OptiScaler-Bridge-Standalone.zip
-            dist/RE2-FSR2-OptiScaler-Bridge-REFramework.zip
-            dist/RE3-FSR2-OptiScaler-Bridge-Standalone.zip
-            dist/RE3-FSR2-OptiScaler-Bridge-REFramework.zip
-            dist/RE7-FSR2-OptiScaler-Bridge-Standalone.zip
-            dist/RE7-FSR2-OptiScaler-Bridge-REFramework.zip
-            dist/RE8-FSR2-OptiScaler-Bridge-Standalone.zip
-            dist/RE8-FSR2-OptiScaler-Bridge-REFramework.zip
-            dist/DMC5-FSR2-OptiScaler-Bridge-Standalone.zip
-            dist/DMC5-FSR2-OptiScaler-Bridge-REFramework.zip
+          $ErrorActionPreference = 'Stop'
+          ./scripts/ValidateReleaseTag.ps1
+          $asset = 'dist/REUpscalerBridge.zip'
+          if (!(Test-Path -LiteralPath $asset -PathType Leaf) -or (Get-Item -LiteralPath $asset).Length -eq 0) { throw 'Release ZIP missing or empty' }
+          $generated = gh api "repos/$env:GH_REPO/releases/generate-notes" -f "tag_name=$env:RELEASE_TAG" -f "target_commitish=$env:TESTED_SHA" --jq .body
+          if ($LASTEXITCODE -ne 0) { throw 'Could not generate release notes' }
+          $licenses = Get-Content -Raw build/universal-license-notices.txt
+          $notes = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          [IO.File]::WriteAllText($notes, (($generated -join "`n") + "`n`n" + $licenses))
+          gh release create $env:RELEASE_TAG $asset --target $env:TESTED_SHA --title $env:RELEASE_TAG --notes-file $notes
+          if ($LASTEXITCODE -ne 0) { throw 'Release publication failed' }
