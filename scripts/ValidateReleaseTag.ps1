@@ -12,3 +12,4 @@ $errorText = gh api "repos/{owner}/{repo}/releases/tags/$tag" 2>&1
 if ($LASTEXITCODE -eq 0) { throw "Release already exists: $tag" }
 if (($errorText -join ' ') -notmatch 'HTTP 404') { throw "Could not check release: $errorText" }
 Write-Host "Validated new release tag $tag"
+exit 0
