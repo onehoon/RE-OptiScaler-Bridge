@@ -480,6 +480,9 @@ PFN_SetPredication o_SetPredication = nullptr;
 std::mutex g_hookMutex;
 bool g_deviceHooked = false;
 bool g_libraryHooked = false;
+#ifdef RE_BRIDGE_UNIVERSAL
+std::array<void*, 2> g_deviceTargets {};
+#endif
 
 void RestoreComputeState(ID3D12GraphicsCommandList* list, const RecordingState* rec)
 {
@@ -971,17 +974,21 @@ void STDMETHODCALLTYPE hkDispatch(ID3D12GraphicsCommandList* list, UINT x, UINT 
 HRESULT WINAPI hkD3D12CreateDevice(IUnknown* adapter, D3D_FEATURE_LEVEL minLevel, REFIID riid, void** outDevice)
 {
 #ifdef RE_BRIDGE_UNIVERSAL
-    // Helper devices must not claim the one-time vtable hook before the game.
     HMODULE caller = nullptr;
-    const bool gameCall = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, static_cast<LPCWSTR>(_ReturnAddress()), &caller) &&
-        caller == GetModuleHandleW(nullptr);
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       static_cast<LPCWSTR>(_ReturnAddress()), &caller);
 #endif
     const HRESULT hr = o_D3D12CreateDevice(adapter, minLevel, riid, outDevice);
     if (SUCCEEDED(hr) && outDevice != nullptr && *outDevice != nullptr)
     {
 #ifdef RE_BRIDGE_UNIVERSAL
-        if (!gameCall) return hr;
+        static std::atomic<unsigned> observations { 0 };
+        if (observations.fetch_add(1, std::memory_order_relaxed) < 8)
+        {
+            wchar_t path[MAX_PATH] {};
+            if (caller) GetModuleFileNameW(caller, path, _countof(path));
+            BRIDGE_LOG_INFO("Observed D3D12CreateDevice from %ls, device=%p", path[0] ? path : L"unknown", *outDevice);
+        }
 #endif
         static std::atomic_flag logged {};
         if (!logged.test_and_set()) BRIDGE_LOG_INFO("Observed successful D3D12CreateDevice");
@@ -1032,6 +1039,69 @@ bool InstallD3D12CreateDeviceHook()
     return true;
 }
 
+#ifdef RE_BRIDGE_UNIVERSAL
+// Before any game pipeline is recognized, a helper can create a device with
+// different implementation addresses. Replace those hooks when the game
+// creates its device instead of retaining the helper's vtable targets.
+bool DetachDeviceHooksLocked()
+{
+    if (DetourTransactionBegin() != NO_ERROR) return false;
+    DetourUpdateThread(GetCurrentThread());
+    const auto detach = [](auto& original, auto hook) {
+        if (original) DetourDetach(reinterpret_cast<PVOID*>(&original), reinterpret_cast<PVOID>(hook));
+    };
+    detach(o_CreateComputePipelineState, hkCreateComputePipelineState);
+    detach(o_CreateCommandList, hkCreateCommandList);
+    detach(o_CreatePipelineLibrary, hkCreatePipelineLibrary);
+    detach(o_CreatePipelineState, hkCreatePipelineState);
+    detach(o_LoadComputePipeline, hkLoadComputePipeline);
+    detach(o_LoadPipeline, hkLoadPipeline);
+    detach(o_AllocatorReset, hkAllocatorReset);
+    detach(o_ListClose, hkListClose);
+    detach(o_ListReset, hkListReset);
+    detach(o_Dispatch, hkDispatch);
+    detach(o_SetPipelineState, hkSetPipelineState);
+    detach(o_SetDescriptorHeaps, hkSetDescriptorHeaps);
+    detach(o_SetComputeRootSignature, hkSetComputeRootSignature);
+    detach(o_SetComputeRootDescriptorTable, hkSetComputeRootDescriptorTable);
+    detach(o_SetComputeRoot32BitConstant, hkSetComputeRoot32BitConstant);
+    detach(o_SetComputeRoot32BitConstants, hkSetComputeRoot32BitConstants);
+    detach(o_SetComputeRootCBV, hkSetComputeRootCBV);
+    detach(o_SetComputeRootSRV, hkSetComputeRootSRV);
+    detach(o_SetComputeRootUAV, hkSetComputeRootUAV);
+    detach(o_SetPredication, hkSetPredication);
+    const auto err = DetourTransactionCommit();
+    if (err != NO_ERROR)
+    {
+        BRIDGE_LOG_WARN("Could not replace helper device hooks: %ld", err);
+        return false;
+    }
+    o_CreateComputePipelineState = nullptr;
+    o_CreateCommandList = nullptr;
+    o_CreatePipelineLibrary = nullptr;
+    o_CreatePipelineState = nullptr;
+    o_LoadComputePipeline = nullptr;
+    o_LoadPipeline = nullptr;
+    o_AllocatorReset = nullptr;
+    o_ListClose = nullptr;
+    o_ListReset = nullptr;
+    o_Dispatch = nullptr;
+    o_SetPipelineState = nullptr;
+    o_SetDescriptorHeaps = nullptr;
+    o_SetComputeRootSignature = nullptr;
+    o_SetComputeRootDescriptorTable = nullptr;
+    o_SetComputeRoot32BitConstant = nullptr;
+    o_SetComputeRoot32BitConstants = nullptr;
+    o_SetComputeRootCBV = nullptr;
+    o_SetComputeRootSRV = nullptr;
+    o_SetComputeRootUAV = nullptr;
+    o_SetPredication = nullptr;
+    g_deviceHooked = false;
+    g_libraryHooked = false;
+    return true;
+}
+#endif
+
 bool EnsureDeviceHooked(ID3D12Device* device)
 {
     if (device == nullptr)
@@ -1039,7 +1109,16 @@ bool EnsureDeviceHooked(ID3D12Device* device)
 
     std::lock_guard lock(g_hookMutex);
     if (g_deviceHooked)
+#ifdef RE_BRIDGE_UNIVERSAL
+    {
+        auto** table = *reinterpret_cast<void***>(device);
+        if (g_deviceTargets[0] == table[11] && g_deviceTargets[1] == table[12]) return true;
+        if (g_pipelineTagGen.load(std::memory_order_acquire) != 1 || !DetachDeviceHooksLocked()) return false;
+        BRIDGE_LOG_INFO("Replacing helper device hooks with a different device implementation");
+    }
+#else
         return true;
+#endif
 
     auto** devVtbl = *reinterpret_cast<void***>(device);
     o_CreateComputePipelineState = reinterpret_cast<PFN_CreateComputePipelineState>(devVtbl[11]);
@@ -1152,6 +1231,9 @@ bool EnsureDeviceHooked(ID3D12Device* device)
     }
 
     g_deviceHooked = true;
+#ifdef RE_BRIDGE_UNIVERSAL
+    g_deviceTargets = { devVtbl[11], devVtbl[12] };
+#endif
     if (o_LoadComputePipeline != nullptr)
         g_libraryHooked = true;
     BRIDGE_LOG_INFO("Hooked D3D12 device (%p) and command list vtables (zero descriptor tracking)", device);
